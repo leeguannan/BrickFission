@@ -52,7 +52,7 @@ const GAME_JSON = {
 
 const PROJECT_CONFIG_JSON = {
   appid: 'touristappid',
-  projectname: '砖石大裂变',
+  projectname: '碎砖大裂变',
   description: '《碎砖大裂变》微信小游戏（Milestone 6 无 DOM 运行时）',
   setting: {
     urlCheck: false,

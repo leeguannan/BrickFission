@@ -16,7 +16,14 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import { makeMockCanvas, type MockCanvas } from '../../game/render/__tests__/mocks.js';
-import { buildHudRegions } from '../../game/platform/CanvasHitTester.js';
+import {
+  CAPSULE_CLEARANCE,
+  buildHudRegions,
+  computeContainViewport,
+  hudActionRowTop,
+  mapDeviceRectToLogical,
+  rectsOverlap,
+} from '../../game/platform/CanvasHitTester.js';
 import {
   WechatGameApp,
   type WechatTouchEvent,
@@ -177,6 +184,8 @@ function createFakeAudioContext(): FakeAudioContext {
 const WINDOW_WIDTH = 375;
 const WINDOW_HEIGHT = 812;
 const SAFE_AREA_TOP = 44;
+/** 伪宿主默认提供的胶囊矩形（375×812 机型的典型位置，设备 CSS px）。 */
+const DEFAULT_CAPSULE = { left: 295, top: 47, right: 367, bottom: 79 };
 
 interface FakeWx {
   api: WechatApi;
@@ -197,7 +206,27 @@ interface FakeWx {
   emitTouch(kind: 'start' | 'move' | 'end', x: number, y: number): void;
 }
 
-function createFakeWx(): FakeWx {
+/** 伪宿主的可配置项（用于模拟不同机型）。 */
+interface FakeWxOptions {
+  /** 屏幕宽（设备 CSS px）。 */
+  width?: number;
+  /** 屏幕高（设备 CSS px）。 */
+  height?: number;
+  /** 顶部安全区（safeArea.top）。 */
+  safeAreaTop?: number;
+  /**
+   * 右上角胶囊按钮矩形（设备 CSS px）。
+   * `undefined` → 宿主提供该 API（返回 null 表示调用失败）；
+   * `null` → 宿主**不提供**该 API（老基础库 / 模拟器）。
+   */
+  capsule?: { left: number; top: number; right: number; bottom: number } | null;
+}
+
+function createFakeWx(options: FakeWxOptions = {}): FakeWx {
+  const width = options.width ?? WINDOW_WIDTH;
+  const height = options.height ?? WINDOW_HEIGHT;
+  const safeAreaTop = options.safeAreaTop ?? SAFE_AREA_TOP;
+  const capsule = options.capsule === undefined ? DEFAULT_CAPSULE : options.capsule;
   const storage = new Map<string, unknown>();
   const canvases: MockCanvas[] = [];
   const audio = createFakeAudioContext();
@@ -231,20 +260,31 @@ function createFakeWx(): FakeWx {
 
   const api = {
     getWindowInfo: () => ({
-      windowWidth: WINDOW_WIDTH,
-      windowHeight: WINDOW_HEIGHT,
-      screenWidth: WINDOW_WIDTH,
-      screenHeight: WINDOW_HEIGHT,
+      windowWidth: width,
+      windowHeight: height,
+      screenWidth: width,
+      screenHeight: height,
       pixelRatio: 2,
-      safeArea: { top: SAFE_AREA_TOP, bottom: WINDOW_HEIGHT, left: 0, right: WINDOW_WIDTH },
+      safeArea: { top: safeAreaTop, bottom: height, left: 0, right: width },
     }),
     createCanvas: () => {
-      const canvas = makeMockCanvas(WINDOW_WIDTH, WINDOW_HEIGHT);
+      const canvas = makeMockCanvas(width, height);
       canvases.push(canvas);
       return canvas;
     },
     createWebAudioContext: () => audio,
     createRewardedVideoAd: () => ad,
+    // 老基础库 / 模拟器不提供该 API 时，属性为 undefined（宿主调用方必须容错）。
+    getMenuButtonBoundingClientRect: capsule
+      ? () => ({
+          left: capsule.left,
+          top: capsule.top,
+          right: capsule.right,
+          bottom: capsule.bottom,
+          width: capsule.right - capsule.left,
+          height: capsule.bottom - capsule.top,
+        })
+      : undefined,
     getStorageSync: (key: string) => storage.get(key),
     setStorageSync: (key: string, value: unknown) => {
       storage.set(key, value);
@@ -344,8 +384,8 @@ async function flushAsync(): Promise<void> {
 }
 
 /** 造一个已启动的微信端应用（不自动驱动帧循环，由测试手动 stepFrame）。 */
-function createApp(): { app: WechatGameApp; wx: FakeWx } {
-  const wx = createFakeWx();
+function createApp(options: FakeWxOptions = {}): { app: WechatGameApp; wx: FakeWx } {
+  const wx = createFakeWx(options);
   const app = new WechatGameApp({
     api: wx.api,
     touchApi: wx.touch,
@@ -563,6 +603,71 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     app.onTouchStart({ touches: [{ clientX: 10, clientY: 10 }] });
     app.onTouchEnd({ changedTouches: [{ clientX: 10, clientY: 10 }] });
     assert.equal(wx.storage.has('brick_fission_save_v1'), true);
+    app.stop();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 真机前瞻加固：右上角胶囊按钮的真实坐标避让                        */
+  /* ---------------------------------------------------------------- */
+
+  it('长屏机型：真实胶囊坐标被映射到逻辑坐标，顶部按钮不与胶囊重叠', () => {
+    const screen = { width: 393, height: 852 };
+    const device = { left: 306, top: 51, right: 381, bottom: 83 };
+    const { app } = createApp({
+      width: screen.width,
+      height: screen.height,
+      safeAreaTop: 59,
+      capsule: device,
+    });
+
+    const layout = app.currentLayout;
+    assert.ok(layout.capsuleRect, '未记录真实胶囊矩形');
+    const capsule = layout.capsuleRect;
+    // 与微信入口使用同一套映射函数（此处独立复算一遍，确保换算一致）。
+    const viewport = computeContainViewport(screen);
+    const expected = mapDeviceRectToLogical(device, viewport);
+    assert.ok(Math.abs(capsule.x - expected.x) < 1e-6);
+    assert.ok(Math.abs(capsule.y - expected.y) < 1e-6);
+    assert.ok(Math.abs(capsule.width - expected.width) < 1e-6);
+    assert.ok(Math.abs(capsule.height - expected.height) < 1e-6);
+
+    // 顶部按钮行整体落在胶囊底边 + 间隙之下。
+    const rowTop = hudActionRowTop(layout);
+    assert.ok(
+      rowTop >= capsule.y + capsule.height + CAPSULE_CLEARANCE,
+      `按钮行 top=${rowTop} 未避开胶囊底 ${capsule.y + capsule.height}`,
+    );
+
+    // 所有 HUD 热区都不得压到胶囊上。
+    const regions = buildHudRegions(layout);
+    assert.ok(regions.length > 0);
+    for (const region of regions) {
+      assert.equal(
+        rectsOverlap(region, capsule),
+        false,
+        `命中区 ${region.id} 与胶囊重叠`,
+      );
+    }
+    app.stop();
+  });
+
+  it('宿主不提供胶囊 API 时回退到保守估计（不传 NaN 布局）', () => {
+    const { app } = createApp({ capsule: null });
+    const layout = app.currentLayout;
+    assert.equal(layout.capsuleRect, null);
+    assert.ok(Number.isFinite(layout.safeAreaTop));
+    assert.ok(Number.isFinite(layout.safeAreaBottom));
+    // 回退估计同样不与任何 HUD 热区重叠。
+    const tester = app.currentLayout;
+    const fallback = {
+      x: tester.width - 96 - 8,
+      y: 4,
+      width: 96,
+      height: 40,
+    };
+    for (const region of buildHudRegions(layout)) {
+      assert.equal(rectsOverlap(region, fallback), false, `命中区 ${region.id} 与回退胶囊重叠`);
+    }
     app.stop();
   });
 });

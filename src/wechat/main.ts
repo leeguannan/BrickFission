@@ -39,13 +39,19 @@ import {
   CanvasHitTester,
   buildModalRegions,
   buildShopRegions,
+  computeContainViewport,
   computeHudLayout,
+  mapDeviceLengthToLogical,
+  mapDeviceRectToLogical,
+  mapDeviceYToLogical,
+  type ContainViewport,
   type HudHitRegion,
   type HudLayout,
+  type HudRect,
   type ShopRowState,
 } from '../game/platform/CanvasHitTester.js';
 import type { AnyCanvas } from '../game/platform/AnyCanvas.js';
-import type { PlayerSaveData } from '../game/platform/IPlatformAdapter.js';
+import type { PlayerSaveData, SystemMetrics } from '../game/platform/IPlatformAdapter.js';
 import {
   SKIN_CATALOG,
   canAffordSkin,
@@ -58,7 +64,12 @@ import {
   unlockNextLevel,
   unlockSkin,
 } from '../game/platform/Progression.js';
-import { WechatAdapter, type WechatApi, type WechatCanvas } from '../game/platform/WechatAdapter.stub.js';
+import {
+  WechatAdapter,
+  type WechatApi,
+  type WechatCanvas,
+  type WechatMenuButtonRect,
+} from '../game/platform/WechatAdapter.stub.js';
 import { Canvas2DRenderer } from '../game/render/Canvas2DRenderer.js';
 import {
   CanvasHudRenderer,
@@ -143,9 +154,10 @@ export class WechatGameApp {
   private readonly audio: IAudioEngine;
   private readonly renderer: Canvas2DRenderer;
 
-  private hud: CanvasHudRenderer;
-  private hitTester: CanvasHitTester;
-  private layout: HudLayout;
+  // 三者均由 `rebuildLayout()` 统一重建（构造函数内即完成首次赋值）。
+  private hud!: CanvasHudRenderer;
+  private hitTester!: CanvasHitTester;
+  private layout!: HudLayout;
 
   private engine: GameEngine;
   private readonly save: PlayerSaveData;
@@ -183,6 +195,12 @@ export class WechatGameApp {
   private viewScale = 1;
   private viewOffsetX = 0;
   private viewOffsetY = 0;
+  /** 胶囊按钮矩形（设备 CSS 像素）；宿主不支持探测时为 null。 */
+  private capsuleDeviceRect: WechatMenuButtonRect | null = null;
+  /** 胶囊按钮矩形（逻辑坐标 720×1280）；宿主不支持探测时为 null。 */
+  private capsuleLogicalRect: HudRect | null = null;
+  /** 底部 Banner 是否可见（布局重建时需要保留）。 */
+  private bannerVisible = false;
 
   private mainCanvas: WechatCanvas | null = null;
   private mainCtx: CanvasRenderingContext2D | null = null;
@@ -240,12 +258,14 @@ export class WechatGameApp {
     });
 
     const metrics = this.adapter.getSystemMetrics();
-    this.layout = computeHudLayout({
-      safeAreaTop: metrics.safeAreaTop,
-      safeAreaBottom: metrics.safeAreaBottom,
-    });
-    this.hud = new CanvasHudRenderer({ layout: this.layout });
-    this.hitTester = new CanvasHitTester(this.layout);
+    this.screenWidth = metrics.width;
+    this.screenHeight = metrics.height;
+    this.dpr = metrics.dpr > 0 ? metrics.dpr : 1;
+    // 胶囊按钮真实矩形（设备 CSS 像素）：宿主不支持探测时为 null，
+    // 布局会回退到 `CanvasHitTester` 的保守估计值。
+    this.capsuleDeviceRect = this.adapter.getMenuButtonRect();
+    this.updateViewTransform();
+    this.rebuildLayout(metrics);
 
     this.snapshot = {
       phase: 'READY_AIM',
@@ -292,6 +312,8 @@ export class WechatGameApp {
     this.renderer.init(this.logicCanvas as unknown as AnyCanvas, WORLD_WIDTH, WORLD_HEIGHT, 1);
     this.renderer.setSkin(this.effectiveSkinId);
     this.updateViewTransform();
+    // 视口变换确定后重建一次布局（胶囊矩形 → 逻辑坐标的映射依赖 viewScale/offset）。
+    this.rebuildLayout(metrics);
 
     this.touchApi.onTouchStart(this.onTouchStart);
     this.touchApi.onTouchMove(this.onTouchMove);
@@ -420,12 +442,12 @@ export class WechatGameApp {
     );
   }
 
-  /** 计算逻辑画布到屏幕的等比缩放与居中偏移。 */
+  /** 计算逻辑画布到屏幕主画布的等比缩放与居中偏移。 */
   private updateViewTransform(): void {
-    const scale = Math.min(this.screenWidth / WORLD_WIDTH, this.screenHeight / WORLD_HEIGHT);
-    this.viewScale = scale > 0 ? scale : 1;
-    this.viewOffsetX = (this.screenWidth - WORLD_WIDTH * this.viewScale) / 2;
-    this.viewOffsetY = (this.screenHeight - WORLD_HEIGHT * this.viewScale) / 2;
+    const viewport = this.containViewport();
+    this.viewScale = viewport.scale;
+    this.viewOffsetX = viewport.offsetX;
+    this.viewOffsetY = viewport.offsetY;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1127,17 +1149,54 @@ export class WechatGameApp {
    * 的环形引用：适配器的 `onBannerVisibilityChange` 只走这里，不再回灌适配器。
    */
   private applyBannerLayout(visible: boolean): void {
+    this.bannerVisible = visible;
+    this.rebuildLayout(this.adapter.getSystemMetrics());
+  }
+
+  /**
+   * 由设备指标 + 胶囊矩形重建 HUD 布局、命中区与 HUD 绘制器。
+   *
+   * **设备 CSS 像素 → 720×1280 逻辑坐标**的映射与等比 contain 变换一致：
+   * `logical = (device - offset) / scale`。
+   *
+   * - `safeAreaTop` 是**坐标**（状态栏下边界）→ 需减去纵向偏移再除缩放；
+   * - `safeAreaBottom` 是**长度**（底部不安全区高度）→ 直接除缩放；
+   * - 胶囊矩形是**四个边界坐标**→ 分别映射后按宽高重建。
+   */
+  private rebuildLayout(metrics: SystemMetrics): void {
+    const viewport = this.containViewport();
+    const safeAreaTop = Math.max(0, mapDeviceYToLogical(metrics.safeAreaTop, viewport));
+    const safeAreaBottom = Math.max(0, mapDeviceLengthToLogical(metrics.safeAreaBottom, viewport));
+    const rect = this.capsuleDeviceRect;
+    this.capsuleLogicalRect = rect ? mapDeviceRectToLogical(rect, viewport) : null;
     this.layout = computeHudLayout({
-      safeAreaTop: this.layout.safeAreaTop,
-      safeAreaBottom: this.layout.safeAreaBottom,
-      bannerVisible: visible,
+      safeAreaTop,
+      safeAreaBottom,
+      bannerVisible: this.bannerVisible,
+      capsuleRect: this.capsuleLogicalRect,
     });
     this.hud = new CanvasHudRenderer({ layout: this.layout });
     this.hitTester = new CanvasHitTester(this.layout);
+    this.restoreOverlay();
+  }
+
+  /** 当前等比 contain 视口（设备 px ↔ 逻辑坐标的唯一映射来源）。 */
+  private containViewport(): ContainViewport {
+    return computeContainViewport(
+      { width: this.screenWidth, height: this.screenHeight },
+      WORLD_WIDTH,
+      WORLD_HEIGHT,
+    );
+  }
+
+  /** 布局重建后恢复当前弹窗 / 商店的覆盖层命中区。 */
+  private restoreOverlay(): void {
     if (this.modal) {
       this.hitTester.setOverlay(buildModalRegions(this.layout, this.modal.actions.length));
     } else if (this.shop) {
       this.hitTester.setOverlay(buildShopRegions(this.layout, this.shopRows));
+    } else {
+      this.hitTester.setOverlay(null);
     }
   }
 

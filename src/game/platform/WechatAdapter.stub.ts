@@ -56,6 +56,22 @@ export interface WechatCanvas {
   getContext(type: '2d'): WechatCanvasContext | null;
 }
 
+/**
+ * 微信右上角胶囊按钮的真实矩形（设备 CSS 像素，原点为屏幕左上角）。
+ *
+ * 由 `wx.getMenuButtonBoundingClientRect()` 提供；不同机型 / 系统版本差异较大
+ * （典型约 87×32，位于右上角），因此真机前瞻加固要求**探测真实坐标**而不是
+ * 一律使用保守估计值。
+ */
+export interface WechatMenuButtonRect {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+  width: number;
+  height: number;
+}
+
 /** 激励视频广告位。 */
 export interface WechatRewardedVideoAd {
   load(): Promise<void>;
@@ -81,6 +97,12 @@ export interface WechatApi {
   offHide(cb: () => void): void;
   onAudioInterruptionBegin(cb: () => void): void;
   offAudioInterruptionBegin(cb: () => void): void;
+  /**
+   * 右上角胶囊按钮矩形（可选）。
+   *
+   * 老版本基础库与部分开发者工具模拟器不提供该 API，调用方必须按「可缺失」处理。
+   */
+  getMenuButtonBoundingClientRect?(): WechatMenuButtonRect;
 }
 
 /** 默认分享文案（带品牌词，符合 docs/04 §1.3 要求）。 */
@@ -167,6 +189,31 @@ export class WechatAdapter implements IPlatformAdapter {
   createAudioContext(): unknown {
     try {
       return this.api.createWebAudioContext();
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 探测右上角胶囊按钮的真实矩形（**设备 CSS 像素**）。
+   *
+   * - 宿主不提供该 API（老基础库 / 模拟器）→ 返回 `null`，调用方回退到保守估计值；
+   * - 宿主抛异常或返回非法矩形 → 同样返回 `null`（绝不把 NaN 传给布局计算）。
+   *
+   * 调用方负责把设备坐标映射回 720×1280 逻辑坐标（见 `src/wechat/main.ts`）。
+   */
+  getMenuButtonRect(): WechatMenuButtonRect | null {
+    try {
+      const probe = this.api.getMenuButtonBoundingClientRect;
+      if (typeof probe !== 'function') return null;
+      const rect = probe.call(this.api);
+      if (!rect) return null;
+      const { top, right, bottom, left } = rect;
+      if (![top, right, bottom, left].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        return null;
+      }
+      if (right <= left || bottom <= top) return null;
+      return { top, right, bottom, left, width: right - left, height: bottom - top };
     } catch {
       return null;
     }

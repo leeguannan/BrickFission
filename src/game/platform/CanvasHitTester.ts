@@ -43,12 +43,18 @@ export interface HudLayout {
   width: number;
   /** 逻辑画布高（默认 1280）。 */
   height: number;
-  /** 顶部安全区（微信胶囊避让区起始高度）。 */
+  /** 顶部安全区（微信胶囊避让区起始高度，逻辑像素）。 */
   safeAreaTop: number;
-  /** 底部安全区（Home Indicator 避让）。 */
+  /** 底部安全区（Home Indicator 避让，逻辑像素）。 */
   safeAreaBottom: number;
   /** 底部 Banner 广告位是否可见。 */
   bannerVisible: boolean;
+  /**
+   * 右上角胶囊按钮的真实矩形（**已映射到逻辑坐标**）。
+   *
+   * 为 null 时回退到 {@link CAPSULE_ZONE_WIDTH} / {@link CAPSULE_ZONE_HEIGHT} 的保守估计。
+   */
+  capsuleRect: HudRect | null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -69,6 +75,8 @@ export const CAPSULE_ZONE_WIDTH = 96;
 export const CAPSULE_ZONE_HEIGHT = 40;
 export const CAPSULE_ZONE_TOP_INSET = 4;
 export const CAPSULE_ZONE_RIGHT_INSET = 8;
+/** 顶部按钮行与胶囊底边之间的最小间隙（逻辑像素）。 */
+export const CAPSULE_CLEARANCE = 8;
 
 /** Fever 能量条高度与其上方的间距。 */
 export const FEVER_BAR_HEIGHT = 16;
@@ -111,6 +119,8 @@ export interface HudLayoutOptions {
   safeAreaTop?: number;
   safeAreaBottom?: number;
   bannerVisible?: boolean;
+  /** 胶囊按钮真实矩形（逻辑坐标，720×1280 坐标系内）。 */
+  capsuleRect?: HudRect | null;
 }
 
 /**
@@ -119,14 +129,21 @@ export interface HudLayoutOptions {
  * 顶部安全区按微信规范夹到 `[SAFE_AREA_TOP_MIN, SAFE_AREA_TOP_MAX]`，
  * 底部 Banner 可见时，所有**可点击**元素必须上移到 `interactiveBottom` 之上
  * （与 `core/Layout.computeBannerLayout` 同一套口径，保证内核与外壳一致）。
+ *
+ * 若提供了**真实胶囊矩形**（`capsuleRect`，逻辑坐标），安全区会被进一步抬高到
+ * `胶囊底边 + CAPSULE_CLEARANCE`，保证顶部按钮行在**任何机型**下都落在胶囊下方。
  */
 export function computeHudLayout(options: HudLayoutOptions = {}): HudLayout {
   const width = options.width ?? 720;
   const height = options.height ?? 1280;
-  const safeAreaTop = Math.max(0, options.safeAreaTop ?? 100);
+  let safeAreaTop = Math.max(0, options.safeAreaTop ?? 100);
   const safeAreaBottom = Math.max(0, options.safeAreaBottom ?? 0);
   const bannerVisible = options.bannerVisible ?? false;
-  return { width, height, safeAreaTop, safeAreaBottom, bannerVisible };
+  const capsuleRect = options.capsuleRect ?? null;
+  if (capsuleRect) {
+    safeAreaTop = Math.max(safeAreaTop, capsuleRect.y + capsuleRect.height + CAPSULE_CLEARANCE);
+  }
+  return { width, height, safeAreaTop, safeAreaBottom, bannerVisible, capsuleRect };
 }
 
 /** 顶部按钮行（暂停 / 倍速 / 商店）的 y 起点。 */
@@ -174,8 +191,15 @@ export function skillButtonRects(layout: HudLayout): { multi: HudRect; triple: H
   };
 }
 
-/** 右上角胶囊禁区。 */
+/**
+ * 右上角胶囊禁区。
+ *
+ * 优先使用**真实胶囊矩形**（已映射到逻辑坐标）；宿主不支持探测时回退到保守估计。
+ */
 export function capsuleZone(layout: HudLayout): HudRect {
+  if (layout.capsuleRect) {
+    return layout.capsuleRect;
+  }
   return {
     x: layout.width - CAPSULE_ZONE_RIGHT_INSET - CAPSULE_ZONE_WIDTH,
     y: layout.safeAreaTop + CAPSULE_ZONE_TOP_INSET,
@@ -188,6 +212,70 @@ export function capsuleZone(layout: HudLayout): HudRect {
 export function bannerZone(layout: HudLayout): HudRect | null {
   if (!layout.bannerVisible) return null;
   return { x: 0, y: layout.height - 100, width: layout.width, height: 100 };
+}
+
+/* ------------------------------------------------------------------ */
+/* 设备坐标 → 逻辑坐标映射（真机前瞻加固）                              */
+/* ------------------------------------------------------------------ */
+
+/** 屏幕（设备 CSS 像素）尺寸。 */
+export interface DeviceScreen {
+  width: number;
+  height: number;
+}
+
+/** 等比 contain 视口：逻辑画布在屏幕中的缩放与居中偏移。 */
+export interface ContainViewport {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+/**
+ * 计算等比 contain 视口。
+ *
+ * 微信端把 720×1280 的逻辑画布整体缩放绘制到屏幕主画布，
+ * 因此「设备坐标 → 逻辑坐标」的映射是：
+ * `logical = (device - offset) / scale`。
+ */
+export function computeContainViewport(
+  screen: DeviceScreen,
+  logicWidth = 720,
+  logicHeight = 1280,
+): ContainViewport {
+  const scale = Math.min(screen.width / logicWidth, screen.height / logicHeight);
+  const safeScale = scale > 0 ? scale : 1;
+  return {
+    scale: safeScale,
+    offsetX: (screen.width - logicWidth * safeScale) / 2,
+    offsetY: (screen.height - logicHeight * safeScale) / 2,
+  };
+}
+
+/** 把设备 CSS 像素的矩形边界映射为逻辑坐标矩形。 */
+export function mapDeviceRectToLogical(
+  rect: { left: number; top: number; right: number; bottom: number },
+  viewport: ContainViewport,
+): HudRect {
+  const scale = viewport.scale > 0 ? viewport.scale : 1;
+  return {
+    x: (rect.left - viewport.offsetX) / scale,
+    y: (rect.top - viewport.offsetY) / scale,
+    width: (rect.right - rect.left) / scale,
+    height: (rect.bottom - rect.top) / scale,
+  };
+}
+
+/** 把设备 CSS 像素的纵坐标映射为逻辑纵坐标。 */
+export function mapDeviceYToLogical(deviceY: number, viewport: ContainViewport): number {
+  const scale = viewport.scale > 0 ? viewport.scale : 1;
+  return (deviceY - viewport.offsetY) / scale;
+}
+
+/** 把设备 CSS 像素的长度映射为逻辑长度。 */
+export function mapDeviceLengthToLogical(deviceLength: number, viewport: ContainViewport): number {
+  const scale = viewport.scale > 0 ? viewport.scale : 1;
+  return deviceLength / scale;
 }
 
 /* ------------------------------------------------------------------ */

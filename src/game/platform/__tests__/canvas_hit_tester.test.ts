@@ -10,13 +10,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  CAPSULE_CLEARANCE,
+  CAPSULE_ZONE_HEIGHT,
+  CAPSULE_ZONE_WIDTH,
   CanvasHitTester,
   buildHudRegions,
   buildModalRegions,
   buildShopRegions,
+  computeContainViewport,
   computeHudLayout,
   feverBarRect,
   hudActionRowTop,
+  mapDeviceLengthToLogical,
+  mapDeviceRectToLogical,
+  mapDeviceYToLogical,
   skillButtonCenterY,
   skillButtonRects,
   type HudHitRegion,
@@ -172,4 +179,85 @@ test('命中区 · buildHudRegions 产出的区域与检测器内部一致', () 
   assert.deepEqual(ids(regions), ids(tester.hud));
   assert.equal(layout.width, WIDTH);
   assert.equal(layout.height, HEIGHT);
+});
+
+/* ------------------------------------------------------------------ */
+/* 真机前瞻加固：真实胶囊按钮坐标避让                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 设备 → 逻辑坐标的映射：与 `src/wechat/main.ts` 用的是同一套纯函数，
+ * 因此这里验证的就是真机上真正生效的那套换算。
+ */
+function logicalCapsule(
+  screen: { width: number; height: number },
+  device: { left: number; top: number; right: number; bottom: number },
+): { x: number; y: number; width: number; height: number } {
+  const viewport = computeContainViewport(screen, WIDTH, HEIGHT);
+  return mapDeviceRectToLogical(device, viewport);
+}
+
+test('胶囊避让 · 长屏机型（393×852）下顶部按钮行落在真实胶囊下方', () => {
+  const screen = { width: 393, height: 852 };
+  // iPhone 15 Pro 类长屏的典型胶囊位置（设备 CSS px）。
+  const device = { left: 306, top: 51, right: 381, bottom: 83 };
+  const capsule = logicalCapsule(screen, device);
+  const layout = computeHudLayout({
+    safeAreaTop: 59,
+    safeAreaBottom: 0,
+    capsuleRect: capsule,
+  });
+  const tester = new CanvasHitTester(layout);
+
+  // 胶囊禁区用的是**真实矩形**而不是保守估计。
+  assert.equal(tester.capsule.x, capsule.x);
+  assert.equal(tester.capsule.width, capsule.width);
+
+  // 顶部按钮行整体下移到胶囊底边 + 间隙之下。
+  const rowTop = hudActionRowTop(layout);
+  assert.ok(
+    rowTop >= capsule.y + capsule.height + CAPSULE_CLEARANCE,
+    `按钮行 top=${rowTop} 未避开胶囊底 ${capsule.y + capsule.height}`,
+  );
+
+  // 任何 HUD 热区都不得压到胶囊上。
+  assert.deepEqual(tester.validate().forbidden, []);
+  assert.deepEqual(tester.validate().overlaps, []);
+});
+
+test('胶囊避让 · 安全区被自动抬高到胶囊底边之下', () => {
+  const capsule = { x: 520, y: 20, width: 160, height: 60 };
+  const layout = computeHudLayout({ safeAreaTop: 30, capsuleRect: capsule });
+  assert.equal(layout.safeAreaTop, capsule.y + capsule.height + CAPSULE_CLEARANCE);
+  assert.ok(hudActionRowTop(layout) > capsule.y + capsule.height);
+});
+
+test('胶囊避让 · 未提供真实胶囊时回退到保守估计矩形', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  assert.equal(tester.layout.capsuleRect, null);
+  assert.equal(tester.capsule.width, CAPSULE_ZONE_WIDTH);
+  assert.equal(tester.capsule.height, CAPSULE_ZONE_HEIGHT);
+  assert.deepEqual(tester.validate().forbidden, []);
+});
+
+test('胶囊避让 · 设备矩形映射到逻辑坐标（含黑边偏移）', () => {
+  const screen = { width: 393, height: 852 };
+  const viewport = computeContainViewport(screen, WIDTH, HEIGHT);
+  // 393/720 = 0.5458 < 852/1280 = 0.6656 → 上下留黑边，横向铺满。
+  assert.ok(viewport.scale > 0 && viewport.scale < 1);
+  assert.ok(Math.abs(viewport.offsetX) < 0.001);
+  assert.ok(viewport.offsetY > 0, '长屏应产生上下黑边偏移');
+
+  const rect = mapDeviceRectToLogical({ left: 0, top: 0, right: 393, bottom: 852 }, viewport);
+  assert.ok(Math.abs(rect.x - 0) < 0.001);
+  assert.ok(Math.abs(rect.width - WIDTH) < 0.001);
+  assert.ok(rect.y < 0, '屏幕顶部应映射到逻辑画布之外');
+  // 整屏映射到逻辑后比逻辑画布更高（上下黑边各占一段）。
+  assert.ok(Math.abs(rect.height - 852 / viewport.scale) < 0.001);
+  assert.ok(rect.height > HEIGHT);
+
+  // 长度映射不受黑边偏移影响。
+  assert.ok(Math.abs(mapDeviceLengthToLogical(100, viewport) - 100 / viewport.scale) < 1e-9);
+  // 纵坐标映射扣除偏移。
+  assert.ok(Math.abs(mapDeviceYToLogical(viewport.offsetY, viewport)) < 1e-9);
 });
