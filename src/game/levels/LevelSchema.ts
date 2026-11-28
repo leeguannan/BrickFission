@@ -23,6 +23,7 @@ import { RLE_EMPTY_SYMBOL } from '../core/BrickGrid.js';
 import type {
   BrickCell,
   BrickRole,
+  LevelMechanicsRuntime,
   LevelRuntimeConfig,
 } from '../core/types.js';
 
@@ -51,9 +52,10 @@ export interface LevelMechanicsConfig {
   defaultBallSpeed?: number;
   initialSkills?: { multiLaunch: number; tripleSplit: number };
   // --- 预留 Step 2~4 扩展字段 ---
-  rotationSpeedDegPerSec?: number; // 预留：如齿轮阵自转
-  bossMode?: boolean; // 预留：Boss 像素体
-  roguePoolId?: string; // 预留：三选一词条池
+  rotationSpeedDegPerSec?: number; // 预留：如齿轮阵自转（Step 3 已启用）
+  rotationSize?: number; // 预留：旋转靶心区域边长（格，Step 3 已启用）
+  bossMode?: boolean; // 预留：Boss 像素体（Step 3 已启用）
+  roguePoolId?: string; // 预留：三选一词条池（Step 3 已启用）
 }
 
 /** 难度评级。 */
@@ -453,6 +455,24 @@ export function toRuntimeConfig(def: LevelDefinitionConfigLike): LevelRuntimeCon
       multiLaunchCount: skills.multiLaunch,
       tripleSplitCount: skills.tripleSplit,
     };
+  }
+  // Milestone 7 / Step 3：把 schema 侧的 mechanics 映射到 core 的
+  // `LevelMechanicsRuntime`（词条池 / Boss 模式 / 旋转靶心）。
+  const mechanics = def.mechanics;
+  if (mechanics) {
+    const runtime: LevelMechanicsRuntime = {};
+    if (mechanics.roguePoolId) runtime.roguePoolId = mechanics.roguePoolId;
+    if (mechanics.bossMode === true) runtime.bossMode = true;
+    if (typeof mechanics.rotationSpeedDegPerSec === 'number' && Number.isFinite(mechanics.rotationSpeedDegPerSec)) {
+      runtime.rotationSpeedDegPerSec = mechanics.rotationSpeedDegPerSec;
+    }
+    if (typeof mechanics.rotationSize === 'number' && Number.isFinite(mechanics.rotationSize)) {
+      runtime.rotationSize = mechanics.rotationSize;
+    }
+    if (typeof mechanics.defaultBallSpeed === 'number' && Number.isFinite(mechanics.defaultBallSpeed)) {
+      runtime.defaultBallSpeed = mechanics.defaultBallSpeed;
+    }
+    if (Object.keys(runtime).length > 0) config.mechanics = runtime;
   }
   return config;
 }

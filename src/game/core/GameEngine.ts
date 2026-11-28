@@ -23,6 +23,11 @@ import {
   BOMB_BLAST_DAMAGE,
   BOMB_BLAST_RADIUS,
   BOMB_CHAIN_MAX_DEPTH,
+  BOSS_DEFAULT_NAME,
+  BOSS_DROP_TAG,
+  BOSS_PHASE_COUNT,
+  BOSS_SHIELD_ABSORB_RATIO,
+  BOSS_SHIELD_RATIO,
   CORE_PIERCE_COUNT,
   CORE_SKILL_CHARGE,
   DEATH_LINE_Y,
@@ -45,6 +50,18 @@ import {
   PRISM_SPLIT_COUNT,
   REVIVE_BALL_COUNT,
   REVIVE_FAN_ANGLES,
+  ROGUE_BALL_SPEED_PER_STACK,
+  ROGUE_BLAST_RADIUS_MAX,
+  ROGUE_CHOICE_OPTION_COUNT,
+  ROGUE_DROP_TAG,
+  ROGUE_EXTRA_START_BALLS_PER_STACK,
+  ROGUE_PADDLE_WIDTH_MAX,
+  ROGUE_PADDLE_WIDTH_PER_STACK,
+  ROGUE_PIERCE_PER_STACK,
+  ROGUE_PRECISE_CHARGE_PER_STACK,
+  ROGUE_TRIGGER_RATIOS,
+  ROTATION_DEFAULT_ROW,
+  ROTATION_DEFAULT_SIZE,
   SKILL_REFILL_COUNT,
   SOFT_HOMING_STEEL_PROBE,
   SOFT_HOMING_TANGENT_FACTOR,
@@ -56,16 +73,21 @@ import { AimRaycaster } from './AimRaycaster.js';
 import { BrickGrid } from './BrickGrid.js';
 import { PhysicsEngine } from './PhysicsEngine.js';
 import type { PhysicsWorld } from './PhysicsEngine.js';
+import { RogueSystem } from './RogueSystem.js';
 import { SkillSystem } from './SkillSystem.js';
 import type { SkillContext, SkillUseResult } from './SkillSystem.js';
 import type {
   AimPrediction,
   Ball,
+  BossSnapshot,
+  BrickCell,
   FeverSnapshot,
   GameEvent,
   GamePhase,
   LevelRuntimeConfig,
   Paddle,
+  RogueBuffId,
+  RogueSnapshot,
   SkillInventory,
 } from './types.js';
 
@@ -131,6 +153,41 @@ export class GameEngine implements PhysicsWorld {
   /** 连锁引爆的统计缓冲（零 GC 复用）。 */
   private readonly blastAffected = { count: 0 };
 
+  /* --- Milestone 7 / Step 3：轻肉鸽三选一与像素 Boss --- */
+  /** 三选一词条系统（仅当关卡显式配置 `mechanics.roguePoolId` 时启用）。 */
+  private readonly rogue: RogueSystem;
+  /** 当前待选词条（长度 0 表示无待选）。 */
+  private readonly rogueChoiceOptions: RogueBuffId[] = [];
+  /** 是否正等待玩家选择词条。 */
+  private rogueChoicePending = false;
+  /** 是否有待打开的三选一请求（在物理步结束后统一处理，避免步内改阶段）。 */
+  private rogueChoiceRequested = false;
+  /** 已触发过的进度阈值位掩码（第 i 位 = 第 i 个阈值已触发）。 */
+  private rogueTriggerMask = 0;
+  /** 词条快照缓存（避免主循环每帧重建）。 */
+  private rogueSnapshotCache: RogueSnapshot | null = null;
+  private rogueSnapshotCacheKey = '';
+  /** Boss 本体砖（带 `boss_core` 标签）的内部引用。 */
+  private readonly bossCells: BrickCell[] = [];
+  /** Boss 本体最大血量。 */
+  private bossMaxHp = 0;
+  /** Boss 护盾剩余血量。 */
+  private bossShieldHp = 0;
+  /** Boss 护盾最大血量。 */
+  private bossShieldMaxHp = 0;
+  /** Boss 当前阶段（1 ~ BOSS_PHASE_COUNT）。 */
+  private bossPhase = 1;
+  /** Boss 名称。 */
+  private bossName = BOSS_DEFAULT_NAME;
+  /** Boss 是否已激活（存在本体砖且未全部摧毁）。 */
+  private bossActive = false;
+  /** Boss 快照缓存。 */
+  private bossSnapshotCache: BossSnapshot | null = null;
+  /** 旋转靶心累计角度（度）。 */
+  private rotationAccumDeg = 0;
+  /** 旋转靶心是否已在本局触发过（用于标记砖层需要整层重绘）。 */
+  private brickLayoutDirty = false;
+
   constructor(options: GameEngineOptions) {
     this.level = options.level;
     this.rng = options.rng ?? Math.random;
@@ -163,6 +220,58 @@ export class GameEngine implements PhysicsWorld {
       spawnBall: (x, y, vx, vy, radius) => this.physics.spawnBall(x, y, vx, vy, radius),
       emit: (event) => this.emit(event),
     };
+
+    // Milestone 7 / Step 3：词条系统默认关闭，仅显式配置 roguePoolId 的关卡启用。
+    this.rogue = new RogueSystem({
+      poolId: options.level.mechanics?.roguePoolId,
+      rng: this.rng,
+    });
+    this.scanBossCells();
+  }
+
+  /**
+   * 扫描 Boss 本体砖。
+   *
+   * - 优先取带 `boss_core` 掉落标签的砖；
+   * - `mechanics.bossMode` 为真但网格没有标签砖时，退化为「血量最高的可破坏砖」。
+   *
+   * 砖块对象在旋转（`BrickGrid.rotateRegion`）时保持对象身份，
+   * 因此这里缓存的引用在整局内始终有效。
+   */
+  private scanBossCells(): void {
+    this.bossCells.length = 0;
+    this.bossMaxHp = 0;
+    this.bossShieldHp = 0;
+    this.bossShieldMaxHp = 0;
+    this.bossPhase = 1;
+    this.bossActive = false;
+    this.bossSnapshotCache = null;
+
+    const bossMode = this.level.mechanics?.bossMode === true;
+    if (!bossMode) return;
+
+    let fallback: BrickCell | null = null;
+    for (let row = 0; row < this.grid.rows; row += 1) {
+      for (let col = 0; col < this.grid.cols; col += 1) {
+        const cell = this.grid.at(col, row);
+        if (!cell || cell.role === 'EMPTY' || cell.role === 'STEEL') continue;
+        if (cell.dropTag === BOSS_DROP_TAG) {
+          this.bossCells.push(cell);
+        } else if (!fallback || cell.maxHp > fallback.maxHp) {
+          fallback = cell;
+        }
+      }
+    }
+    if (this.bossCells.length === 0 && fallback) {
+      this.bossCells.push(fallback);
+    }
+    for (const cell of this.bossCells) {
+      this.bossMaxHp += cell.maxHp;
+    }
+    this.bossShieldMaxHp = Math.round(this.bossMaxHp * BOSS_SHIELD_RATIO);
+    this.bossShieldHp = this.bossShieldMaxHp;
+    this.bossActive = this.bossMaxHp > 0;
+    this.bossName = BOSS_DEFAULT_NAME;
   }
 
   /* ---------------------------------------------------------------- */
@@ -255,6 +364,73 @@ export class GameEngine implements PhysicsWorld {
   }
 
   /* ---------------------------------------------------------------- */
+  /* Milestone 7 / Step 3：词条与 Boss 只读快照                          */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 轻肉鸽三选一快照（Milestone 7 / Step 3）。
+   *
+   * 快照按「词条版本号 + 待选状态」缓存，只有词条真正变化时才重建，
+   * 保证主循环零分配。
+   */
+  get rogueSnapshot(): RogueSnapshot {
+    const cacheKey = `${this.rogue.version}:${this.rogueChoicePending ? 1 : 0}:${this.rogueChoiceOptions.length}`;
+    if (this.rogueSnapshotCache && this.rogueSnapshotCacheKey === cacheKey) {
+      return this.rogueSnapshotCache;
+    }
+    this.rogueSnapshotCacheKey = cacheKey;
+    this.rogueSnapshotCache = this.rogue.snapshot({
+      pending: this.rogueChoicePending,
+      options: this.rogueChoiceOptions,
+    });
+    return this.rogueSnapshotCache;
+  }
+
+  /** 像素 Boss 快照（本体血量 / 护盾 / 阶段）。 */
+  get bossSnapshot(): BossSnapshot {
+    if (this.bossSnapshotCache) return this.bossSnapshotCache;
+    this.bossSnapshotCache = {
+      name: this.bossName,
+      hp: this.currentBossHp(),
+      maxHp: this.bossMaxHp,
+      shieldHp: this.bossShieldHp,
+      shieldMaxHp: this.bossShieldMaxHp,
+      phase: this.bossPhase,
+      active: this.bossActive,
+    };
+    return this.bossSnapshotCache;
+  }
+
+  /** 词条系统是否启用（等价于关卡配置了 roguePoolId）。 */
+  get rogueEnabled(): boolean {
+    return this.rogue.enabled;
+  }
+
+  /** Boss 是否处于激活状态。 */
+  get bossIsActive(): boolean {
+    return this.bossActive;
+  }
+
+  /**
+   * 取出并清空「砖层布局已变更」标记。
+   *
+   * 旋转靶心会把砖块搬到别的格子，渲染层的增量重绘无法表达这种搬运，
+   * 因此旋转后必须整层重建（`RenderContextData.fullRebuildBricks`）。
+   */
+  consumeBrickLayoutDirty(): boolean {
+    const dirty = this.brickLayoutDirty;
+    this.brickLayoutDirty = false;
+    return dirty;
+  }
+
+  /** Boss 本体当前剩余血量（按缓存的本体砖对象求和）。 */
+  private currentBossHp(): number {
+    let hp = 0;
+    for (const cell of this.bossCells) hp += cell.hp;
+    return hp;
+  }
+
+  /* ---------------------------------------------------------------- */
   /* 输入                                                              */
   /* ---------------------------------------------------------------- */
 
@@ -306,8 +482,33 @@ export class GameEngine implements PhysicsWorld {
     this.phase = 'PLAYING';
     this.elapsedSec = 0;
     this.idleBrickSec = 0;
+    this.spawnExtraStartBalls(docked.x, docked.y, rad);
     this.checkOutcome();
     return true;
+  }
+
+  /**
+   * 词条「先手连发」：额外补发起始球。
+   *
+   * 只在词条已生效时补发（层数 × ROGUE_EXTRA_START_BALLS_PER_STACK），
+   * 补发球沿瞄准方向左右散开；球池满时静默跳过（不改变既有溢出策略）。
+   */
+  private spawnExtraStartBalls(x: number, y: number, baseRad: number): void {
+    const stacks = this.rogue.stacksOf('EXTRA_START_BALLS');
+    if (stacks <= 0) return;
+    const extra = stacks * ROGUE_EXTRA_START_BALLS_PER_STACK;
+    const spread = 8 * Math.PI / 180;
+    for (let i = 0; i < extra; i += 1) {
+      const offset = (i - (extra - 1) / 2) * spread;
+      const rad = baseRad + offset;
+      this.physics.spawnBall(
+        x,
+        y,
+        BASE_BALL_SPEED * Math.sin(rad),
+        -BASE_BALL_SPEED * Math.cos(rad),
+        BALL_RADIUS,
+      );
+    }
   }
 
   /**
@@ -423,7 +624,131 @@ export class GameEngine implements PhysicsWorld {
       if (this.phase !== 'PLAYING') break;
     }
 
+    if (this.phase === 'PLAYING') {
+      this.updateRotation(frameDt);
+      this.openPendingRogueChoice();
+    }
+
     this.updateEndgameAssist();
+  }
+
+  /**
+   * 旋转靶心推进（Milestone 7 / Step 3）。
+   *
+   * `mechanics.rotationSpeedDegPerSec` 决定转速；每累计 90° 就把
+   * `rotationSize` 见方的区域整体顺时针旋转一次（`BrickGrid.rotateRegion`）。
+   * 旋转会把砖块搬到别的格子，因此同时置位「砖层布局已变更」标记，
+   * 让渲染层做一次整层重建（增量重绘无法表达砖块搬运）。
+   */
+  private updateRotation(dt: number): void {
+    const speed = this.level.mechanics?.rotationSpeedDegPerSec ?? 0;
+    if (!Number.isFinite(speed) || speed <= 0) return;
+    const size = this.level.mechanics?.rotationSize ?? ROTATION_DEFAULT_SIZE;
+    this.rotationAccumDeg += speed * dt;
+    while (this.rotationAccumDeg >= 90) {
+      this.rotationAccumDeg -= 90;
+      const col0 = Math.max(0, Math.floor((this.grid.cols - size) / 2));
+      const row0 = Math.max(0, Math.min(ROTATION_DEFAULT_ROW, this.grid.rows - size));
+      if (this.grid.rotateRegion(col0, row0, size)) {
+        this.brickLayoutDirty = true;
+      }
+    }
+  }
+
+  /**
+   * 若有待处理的三选一请求，则进入 `ROGUE_CHOICE` 阶段并派发事件。
+   *
+   * 该阶段会暂停物理（`update()` 只在 `PLAYING` 阶段推进），
+   * 玩家选完后由 `chooseRogueBuff()` 恢复战斗。
+   */
+  private openPendingRogueChoice(): void {
+    if (!this.rogueChoiceRequested) return;
+    this.rogueChoiceRequested = false;
+    if (!this.rogue.enabled || this.rogueChoicePending) return;
+    if (this.phase !== 'PLAYING') return;
+
+    const options = this.rogue.offer(ROGUE_CHOICE_OPTION_COUNT);
+    if (options.length === 0) return;
+
+    this.rogueChoiceOptions.length = 0;
+    for (const id of options) this.rogueChoiceOptions.push(id);
+    this.rogueChoicePending = true;
+    this.phase = 'ROGUE_CHOICE';
+    this.emit({ type: 'ROGUE_CHOICE_OFFERED', options: options.slice() });
+  }
+
+  /**
+   * 玩家选择三选一词条（Web HUD / 微信 Canvas HUD 共用此入口）。
+   *
+   * 选择后立即生效并恢复战斗；非法选择（不在候选内 / 非待选状态）返回 false。
+   */
+  chooseRogueBuff(id: RogueBuffId): boolean {
+    if (!this.rogueChoicePending || this.phase !== 'ROGUE_CHOICE') return false;
+    if (!this.rogueChoiceOptions.includes(id)) return false;
+    if (!this.rogue.take(id)) return false;
+
+    const stacks = this.rogue.stacksOf(id);
+    this.applyRogueBuffEffect(id, stacks);
+
+    this.rogueChoicePending = false;
+    this.rogueChoiceOptions.length = 0;
+    this.phase = 'PLAYING';
+    this.emit({ type: 'ROGUE_BUFF_TAKEN', buff: id, stacks });
+    return true;
+  }
+
+  /**
+   * 落地词条效果（由 `chooseRogueBuff()` 调用）。
+   *
+   * 各词条只改物理参数，不改网格结构，保证与渲染层完全解耦。
+   */
+  private applyRogueBuffEffect(id: RogueBuffId, stacks: number): void {
+    switch (id) {
+      case 'PADDLE_WIDE': {
+        const width = PADDLE_WIDTH + ROGUE_PADDLE_WIDTH_PER_STACK * stacks;
+        this.paddle.width = Math.min(ROGUE_PADDLE_WIDTH_MAX, width);
+        break;
+      }
+      case 'BALL_SPEED_UP': {
+        // 已在场的球同步提速（比例换算），新生成的球走 `ballSpeedMultiplier()`。
+        const ratio = this.rogueBallSpeedMultiplier() / Math.max(1, 1 + ROGUE_BALL_SPEED_PER_STACK * (stacks - 1));
+        if (Number.isFinite(ratio) && ratio > 0 && ratio !== 1) {
+          for (const ball of this.physics.balls) {
+            if (!ball.active) continue;
+            ball.vx *= ratio;
+            ball.vy *= ratio;
+          }
+        }
+        break;
+      }
+      case 'EXTRA_START_BALLS': {
+        const docked = this.dockedBallPosition;
+        this.spawnExtraStartBalls(docked.x, docked.y, (this.aimAngleDeg * Math.PI) / 180);
+        break;
+      }
+      default:
+        // PIERCE_PLUS / PRECISE_CHARGE_FAST / BLAST_RADIUS_UP 为被动效果，
+        // 在对应触发点读取层数即可，无需在此处理。
+        break;
+    }
+  }
+
+  /** 词条「疾风弹速」提供的球速倍率（仅作用于新生成的球）。 */
+  private rogueBallSpeedMultiplier(): number {
+    const stacks = this.rogue.stacksOf('BALL_SPEED_UP');
+    if (stacks <= 0) return 1;
+    return 1 + ROGUE_BALL_SPEED_PER_STACK * stacks;
+  }
+
+  /**
+   * 词条「爆破扩张」提供的炸弹冲击波半径（格）。
+   *
+   * 基础半径 `BOMB_BLAST_RADIUS` = 1（3×3），叠满 1 层后为 2（5×5）。
+   */
+  private rogueBlastRadius(): number {
+    const stacks = this.rogue.stacksOf('BLAST_RADIUS_UP');
+    if (stacks <= 0) return BOMB_BLAST_RADIUS;
+    return Math.min(ROGUE_BLAST_RADIUS_MAX, BOMB_BLAST_RADIUS + stacks);
   }
 
   /** 挡板平滑跟随（targetX → x，受最大跟随速度限制）。 */
@@ -630,7 +955,7 @@ export class GameEngine implements PhysicsWorld {
    * 也不会出现无限递归。
    */
   private explodeBomb(col: number, row: number, depth: number): void {
-    const radius = BOMB_BLAST_RADIUS;
+    const radius = this.rogueBlastRadius();
     for (let dr = -radius; dr <= radius; dr++) {
       for (let dc = -radius; dc <= radius; dc++) {
         if (dc === 0 && dr === 0) continue;
@@ -732,7 +1057,10 @@ export class GameEngine implements PhysicsWorld {
     // Fever 期间不再累计能量（结束后清零重新积攒）。
     if (this.feverActive) return;
 
-    this.feverEnergy = Math.min(FEVER_ENERGY_MAX, this.feverEnergy + FEVER_ENERGY_PER_CATCH);
+    // 词条「精准充能」按层数放大每次充能量。
+    const chargeStacks = this.rogue.stacksOf('PRECISE_CHARGE_FAST');
+    const gain = FEVER_ENERGY_PER_CATCH * (1 + ROGUE_PRECISE_CHARGE_PER_STACK * chargeStacks);
+    this.feverEnergy = Math.min(FEVER_ENERGY_MAX, this.feverEnergy + gain);
     this.emit({ type: 'PRECISE_CATCH', offsetRatio, feverEnergy: this.feverEnergy });
     if (this.feverEnergy >= FEVER_ENERGY_MAX) {
       this.activateFever();
@@ -801,9 +1129,129 @@ export class GameEngine implements PhysicsWorld {
     }
   }
 
-  /** 砖块被击碎：推进技能充能。 */
-  onBrickDestroyed(_col: number, _row: number): void {
+  /** 砖块被击碎：推进技能充能 + 词条触发判定。 */
+  onBrickDestroyed(col: number, row: number): void {
     this.skills.notifyBrickDestroyed(1, (event) => this.emit(event));
+
+    // 词条「穿透强化」：每次击碎砖块给场上球追加穿透次数。
+    const pierceStacks = this.rogue.stacksOf('PIERCE_PLUS');
+    if (pierceStacks > 0) {
+      const bonus = ROGUE_PIERCE_PER_STACK * pierceStacks;
+      for (const ball of this.physics.balls) {
+        if (!ball.active) continue;
+        ball.pierceCount += bonus;
+      }
+    }
+
+    this.requestRogueChoice(col, row);
+  }
+
+  /**
+   * 三选一触发判定（Milestone 7 / Step 3）。
+   *
+   * 两条触发路径：
+   *   1. 击碎带 `buff_3choose1` 掉落标签的砖 → 立即触发；
+   *   2. 已击碎比例达到 `ROGUE_TRIGGER_RATIOS` 阈值（35% / 70%）→ 触发。
+   *
+   * 未配置 `roguePoolId` 的关卡（含既有 20 关）100% 不触发。
+   */
+  private requestRogueChoice(col: number, row: number): void {
+    if (!this.rogue.enabled) return;
+    if (this.rogueChoicePending || this.rogueChoiceRequested) return;
+
+    const cell = this.grid.at(col, row);
+    if (cell && cell.dropTag === ROGUE_DROP_TAG) {
+      this.rogueChoiceRequested = true;
+      return;
+    }
+
+    const progress = 1 - this.grid.remainingRatio;
+    for (let i = 0; i < ROGUE_TRIGGER_RATIOS.length; i += 1) {
+      const bit = 1 << i;
+      if (this.rogueTriggerMask & bit) continue;
+      const ratio = ROGUE_TRIGGER_RATIOS[i];
+      if (ratio === undefined) continue;
+      if (progress < ratio) continue;
+      this.rogueTriggerMask |= bit;
+      this.rogueChoiceRequested = true;
+      return;
+    }
+  }
+
+  /**
+   * Boss 护盾吸收伤害（Milestone 7 / Step 3）。
+   *
+   * 护盾存续时，本次伤害的 `ceil(damage * BOSS_SHIELD_ABSORB_RATIO)` 点由护盾承担，
+   * 剩余部分才计入 Boss 本体；护盾归零后伤害全部进入本体。
+   */
+  bossShieldAbsorb(col: number, row: number, damage: number): number {
+    if (!this.bossActive || this.bossShieldHp <= 0) return 0;
+    if (damage <= 0) return 0;
+    const cell = this.grid.at(col, row);
+    if (!cell || !this.isBossCell(cell)) return 0;
+    const want = Math.ceil(damage * BOSS_SHIELD_ABSORB_RATIO);
+    const absorbed = Math.min(this.bossShieldHp, want, damage);
+    this.bossShieldHp -= absorbed;
+    return absorbed;
+  }
+
+  /**
+   * 砖块受击回调（Milestone 7 / Step 3）：用于 Boss 血量 / 阶段反馈。
+   *
+   * 仅当受击的是 Boss 本体砖时才更新快照并派发 `BOSS_HIT`。
+   */
+  onBrickDamaged(col: number, row: number, _damage: number, _hp: number, destroyed: boolean): void {
+    if (!this.bossActive) return;
+    const cell = this.grid.at(col, row);
+    if (!cell || !this.isBossCell(cell)) return;
+
+    const prevPhase = this.bossPhase;
+    this.bossPhase = this.computeBossPhase();
+    this.bossSnapshotCache = null;
+    this.emit({
+      type: 'BOSS_HIT',
+      hp: this.currentBossHp(),
+      maxHp: this.bossMaxHp,
+      shieldHp: this.bossShieldHp,
+      phase: this.bossPhase,
+    });
+    if (this.bossPhase !== prevPhase) {
+      this.emit({ type: 'BOSS_PHASE_CHANGED', phase: this.bossPhase });
+    }
+    if (destroyed) {
+      this.bossActive = false;
+      this.bossSnapshotCache = null;
+      this.emit({ type: 'BOSS_DEFEATED' });
+    }
+  }
+
+  /** 该砖是否为 Boss 本体。 */
+  private isBossCell(cell: BrickCell): boolean {
+    for (const bossCell of this.bossCells) {
+      if (bossCell === cell) return true;
+    }
+    return false;
+  }
+
+  /** 按剩余血量比例计算 Boss 阶段（1 ~ BOSS_PHASE_COUNT，血量越低阶段越高）。 */
+  private computeBossPhase(): number {
+    if (this.bossMaxHp <= 0) return 1;
+    const ratio = this.currentBossHp() / this.bossMaxHp;
+    const phases = Math.max(1, BOSS_PHASE_COUNT);
+    // 满血 → 阶段 1；血量比例每下降一档进入下一阶段。
+    let phase = phases - Math.ceil(ratio * phases) + 1;
+    if (phase < 1) phase = 1;
+    if (phase > phases) phase = phases;
+    return phase;
+  }
+
+  /**
+   * 词条「疾风弹速」提供的球速倍率（物理层在 `spawnBall` 时应用）。
+   *
+   * 只影响**新生成**的球，避免中途改写场上已有球的速度模型。
+   */
+  ballSpeedMultiplier(): number {
+    return this.rogueBallSpeedMultiplier();
   }
 
   /** 撞击墙面或挡板：残局软追踪。 */
@@ -850,6 +1298,19 @@ export class GameEngine implements PhysicsWorld {
     this.events.length = 0;
     this.paddle.x = (WALL_LEFT + WALL_RIGHT) * 0.5;
     this.paddle.targetX = this.paddle.x;
+    this.paddle.width = PADDLE_WIDTH;
+
+    // Milestone 7 / Step 3：词条 / Boss / 旋转状态复位。
+    this.rogue.reset();
+    this.rogueChoicePending = false;
+    this.rogueChoiceRequested = false;
+    this.rogueChoiceOptions.length = 0;
+    this.rogueTriggerMask = 0;
+    this.rogueSnapshotCache = null;
+    this.rogueSnapshotCacheKey = '';
+    this.rotationAccumDeg = 0;
+    this.brickLayoutDirty = false;
+    this.scanBossCells();
   }
 }
 

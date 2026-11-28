@@ -27,17 +27,24 @@ import {
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from '../game/core/constants.js';
-import type { GameEvent, LevelRuntimeConfig } from '../game/core/types.js';
+import type { GameEvent, LevelRuntimeConfig, RogueBuffId } from '../game/core/types.js';
+import { findRogueBuff } from '../game/core/RogueSystem.js';
 import {
   BUILTIN_LEVEL_COUNT,
   getBuiltinLevel,
   getBuiltinRuntimeConfig,
 } from '../game/levels/builtinLevels.js';
+import {
+  STEP3_DEMO_LEVEL_COUNT,
+  STEP3_DEMO_LEVELS,
+  getStep3RuntimeConfig,
+} from '../game/levels/step3Levels.js';
 import type { IAudioEngine } from '../game/audio/IAudioEngine.js';
 import { WebAudioEngine } from '../game/audio/WebAudioEngine.js';
 import {
   CanvasHitTester,
   buildModalRegions,
+  buildRogueRegions,
   buildShopRegions,
   computeContainViewport,
   computeHudLayout,
@@ -76,6 +83,8 @@ import {
   type CanvasHudModel,
   type CanvasModalAction,
   type CanvasModalModel,
+  type CanvasRogueCard,
+  type CanvasRogueModel,
   type CanvasShopEntry,
   type CanvasShopModel,
 } from '../game/render/CanvasHudRenderer.js';
@@ -181,6 +190,9 @@ export class WechatGameApp {
   private readonly snapshot: GameSnapshot;
 
   private modal: CanvasModalModel | null = null;
+  /* Milestone 7 / Step 3：三选一词条面板 */
+  private rogue: CanvasRogueModel | null = null;
+  private rogueOptions: RogueBuffId[] = [];
   private readonly modalHandlers: (() => void)[] = [];
   private shop: CanvasShopModel | null = null;
   private readonly shopRows: ShopRowState[] = [];
@@ -540,9 +552,64 @@ export class WechatGameApp {
         this.audio.playFeverEnd();
         this.audio.setFever(false);
         break;
+      /* ---------------- Milestone 7 / Step 3 ---------------- */
+      case 'ROGUE_CHOICE_OFFERED':
+        this.audio.playRogueOffer();
+        this.renderer.triggerScreenShake(8, 240);
+        this.openRogueChoice(event.options);
+        break;
+      case 'ROGUE_BUFF_TAKEN':
+        this.audio.playRoguePick();
+        this.renderer.triggerScreenShake(6, 200);
+        break;
+      case 'BOSS_HIT':
+        this.audio.playBossHit();
+        break;
+      case 'BOSS_PHASE_CHANGED':
+        this.audio.playBossPhase();
+        this.renderer.triggerScreenShake(14, 360);
+        break;
+      case 'BOSS_DEFEATED':
+        this.audio.playBossDefeated();
+        this.renderer.triggerScreenShake(18, 480);
+        this.adapter.vibrateShort('heavy');
+        break;
       default:
         break;
     }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 三选一词条（Milestone 7 / Step 3）                                 */
+  /* ---------------------------------------------------------------- */
+
+  /** 打开三选一面板（引擎已处于 ROGUE_CHOICE，物理天然暂停）。 */
+  private openRogueChoice(options: readonly RogueBuffId[]): void {
+    this.rogueOptions = [];
+    const cards: CanvasRogueCard[] = [];
+    for (const id of options) {
+      if (this.rogueOptions.length >= 3) break;
+      this.rogueOptions.push(id);
+      const def = findRogueBuff(id);
+      cards.push({ id, name: def ? def.name : id, description: def ? def.description : '' });
+    }
+    this.rogue = { options: cards };
+    this.hitTester.setOverlay(buildRogueRegions(this.layout, cards.map((c) => c.id)));
+  }
+
+  /** 关闭三选一面板（选中词条后调用）。 */
+  private closeRogueChoice(): void {
+    this.rogue = null;
+    this.rogueOptions = [];
+    this.hitTester.setOverlay(null);
+  }
+
+  /** 玩家点击某张词条卡片。 */
+  private pickRogueBuff(index: number): void {
+    const id = this.rogueOptions[index];
+    this.closeRogueChoice();
+    if (!id) return;
+    this.engine.chooseRogueBuff(id);
   }
 
   private spawnBurstParticles(
@@ -666,6 +733,11 @@ export class WechatGameApp {
       const index = Number(region.id.slice('modal.action.'.length));
       const handler = Number.isInteger(index) ? this.modalHandlers[index] : undefined;
       if (handler) handler();
+      return;
+    }
+    if (region.kind === 'rogue') {
+      const index = Number(region.id.slice('rogue.card.'.length));
+      if (Number.isInteger(index)) this.pickRogueBuff(index);
       return;
     }
     // 商店
@@ -1034,7 +1106,13 @@ export class WechatGameApp {
 
   /** 切换关卡（未解锁则忽略）。 */
   private switchLevel(index: number): void {
-    const safe = Math.max(0, Math.min(BUILTIN_LEVEL_COUNT - 1, index));
+    const total = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+    const safe = Math.max(0, Math.min(total - 1, index));
+    // Step 3 演示关是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
+    if (safe >= BUILTIN_LEVEL_COUNT) {
+      this.loadStep3Level(safe - BUILTIN_LEVEL_COUNT);
+      return;
+    }
     if (safe + 1 > this.save.unlockedLevel) return;
     this.persistSkillStock();
     this.levelIndex = safe;
@@ -1044,11 +1122,30 @@ export class WechatGameApp {
     this.afterLevelReload();
   }
 
+  /**
+   * Milestone 7 / Step 3：载入 Step 3 演示关（轻肉鸽 / Boss / 旋转靶心）。
+   *
+   * 公开方法，供 UI 入口与 Node 伪宿主测试直接调用。
+   */
+  loadStep3Level(index: number): void {
+    const safe = Math.max(0, Math.min(STEP3_DEMO_LEVEL_COUNT - 1, index));
+    this.persistSkillStock();
+    this.levelIndex = BUILTIN_LEVEL_COUNT + safe;
+    this.trialSkinId = null;
+    this.engine = this.createEngine(getStep3RuntimeConfig(safe));
+    this.renderer.setSkin(this.effectiveSkinId);
+    this.afterLevelReload();
+  }
+
   /** 重开本关。 */
   private restartLevel(): void {
     this.persistSkillStock();
     this.trialSkinId = null;
-    this.engine = this.createEngine(getBuiltinRuntimeConfig(this.levelIndex));
+    const level =
+      this.levelIndex >= BUILTIN_LEVEL_COUNT
+        ? getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT)
+        : getBuiltinRuntimeConfig(this.levelIndex);
+    this.engine = this.createEngine(level);
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
   }
@@ -1113,7 +1210,10 @@ export class WechatGameApp {
     return {
       phase: this.engine.currentPhase,
       levelNo: this.levelIndex + 1,
-      levelName: getBuiltinLevel(this.levelIndex).name,
+      levelName:
+        this.levelIndex >= BUILTIN_LEVEL_COUNT
+          ? (STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? 'Step 3')
+          : getBuiltinLevel(this.levelIndex).name,
       remainingBreakable: this.engine.remainingBreakable,
       totalBreakable: this.engine.grid.totalBreakable,
       coins: this.save.coins,
@@ -1121,6 +1221,8 @@ export class WechatGameApp {
       muted: this.muted,
       paused: this.engine.currentPhase === 'PAUSED',
       fever,
+      boss: this.engine.bossSnapshot,
+      rogue: this.rogue,
       multiLaunchCount: inv.multiLaunchCount,
       tripleSplitCount: inv.tripleSplitCount,
       aimHint: this.engine.currentPhase === 'READY_AIM' ? '拖动瞄准，松手发球' : '',
@@ -1191,7 +1293,9 @@ export class WechatGameApp {
 
   /** 布局重建后恢复当前弹窗 / 商店的覆盖层命中区。 */
   private restoreOverlay(): void {
-    if (this.modal) {
+    if (this.rogue) {
+      this.hitTester.setOverlay(buildRogueRegions(this.layout, this.rogue.options.map((c) => c.id)));
+    } else if (this.modal) {
       this.hitTester.setOverlay(buildModalRegions(this.layout, this.modal.actions.length));
     } else if (this.shop) {
       this.hitTester.setOverlay(buildShopRegions(this.layout, this.shopRows));

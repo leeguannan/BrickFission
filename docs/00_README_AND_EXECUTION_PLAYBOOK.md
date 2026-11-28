@@ -111,6 +111,7 @@ src/
 | M4 | 商业化闭环（复活 / 技能补给 / 皮肤商店 / 金币 / 解锁持久化）、`src/game/platform/WechatAdapter.stub.ts`、安全区与 Banner 预留 | 见 §6 交付清单 | 35 例平台单测 + 13 例商业化内核单测；`npm run lint` 零报错；`npm run build` 成功；满池压测平均 0.011ms/帧 |
 | M5 | Step 2 微策略爆破：BOMB / PRISM / CORE 三种特殊砖 + 精准接球 Fever 暴走 + 渲染/音频/HUD 呈现 + Studio 新笔刷 | 见 §7 | 新增 44 例单测（总计 242 例）；`npm run test:bot` **17/20 + 最低破砖率 70.2%**，第 04/10/17/18/19/20 关与基线**逐帧一致** |
 | M6 | 微信小游戏无 DOM 运行时与打包链路：`src/wechat/main.ts`（无 DOM 壳层）、`src/game/render/CanvasHudRenderer.ts`（Canvas 版 HUD + 弹窗）、`src/game/platform/CanvasHitTester.ts`（纯逻辑命中区）、`scripts/build-wechat.ts`（`npm run build:wechat`） | 见 §8 | 新增 38 例单测（总计 280 例）；`dist-wechat/game.js` 实测 **139.96KB**（上限 500KB）；产物零 `document.` / `window.` / `HTMLCanvasElement` / `localStorage` / `eval(` / `new Function(`；CI 新增「微信打包 + 产物纯净度复核」两步 |
+| CP2 | Step 3 轻肉鸽「三选一」词条（6 种纯物理词条）+ 像素 Boss（护盾 / 阶段 / 血条）+ 旋转靶心动态阵型 + 3 个 Step3 演示关 + Web/微信双端 UI | 见 §9 | 新增 **40 例**单测（总计 **326 例**）；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`npm run test:e2e` **7 条**全绿；`dist-wechat/game.js` **163.44KB** |
 
 ### 5.1 已知文档口径差（提交前如实标注）
 
@@ -132,15 +133,15 @@ src/
 | 命令 | 作用 | 当前结果 |
 | :--- | :--- | :--- |
 | `npm run lint` | `tsc -p tsconfig.core.json --noEmit && tsc --noEmit`（内核纯净 + 全量类型） | 零报错 |
-| `npm test` | `node:test` 单元测试（core / render / levels / platform / ai / studio / wechat） | 280 例全绿 |
+| `npm test` | `node:test` 单元测试（core / render / levels / platform / ai / studio / wechat） | 326 例全绿 |
 | `npm run bench` | 满池物理压测（引擎球池上限 200 球） | 平均 0.007~0.011ms/帧 |
 | `npm run test:bot` | 20 关 AI 无头通关回归（`scripts/test-levels-playthrough.ts`） | **V1 拍板基线**：17/20 通关 + 无 NaN/不可恢复 LOST + 全关破砖率 ≥70% + 单关 ≤300s → 实测 **17/20**，最低破砖率 70.2%（第 09 关），**exit 0** |
 | `npm run test:bot:ci` | 同 `test:bot`（保留别名，CI 与本地同一门禁） | 同上 |
-| `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | 6 条链路全绿 |
+| `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | 7 条链路全绿 |
 | `npm run test:all` | 上述六步串行执行（宽松档口径） | 全绿 |
 | `npm run test:ai` | 仅机器人 AI 单元测试（`src/game/ai/__tests__/`） | 15 例全绿 |
-| `npm run build` | Vite 生产构建 | 产物 JS 160.88KB（gzip 48.21KB），远低于 500KB 目标 |
-| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **139.96KB**；体积与禁用串守门全部通过 |
+| `npm run build` | Vite 生产构建 | 产物 JS 180.15KB（gzip 53.15KB），远低于 500KB 目标 |
+| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **163.44KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过 |
 
 ### 6.2 分层结构
 
@@ -407,3 +408,64 @@ src/
 2. **伪宿主必须补齐音源节点**：`createOscillator()` / `createBufferSource()` 只返回 `connect/disconnect` 会在第一次发声时抛 `osc.start is not a function`。伪 AudioContext 至少要实现 `start/stop/onended` 与 `createBuffer`。
 3. **`READY_AIM` 阶段没有「暂停」语义**：`GameEngine.pause()` 在未发球时不会把阶段切成 `PAUSED`。测试「暂停面板」与「音频打断」必须先发球进入 `PLAYING`。
 4. **皮肤商店的行序以 `SKIN_CATALOG` 为准**：`capsule_blue`（默认已装备）→ `bamboo_green`（可试用）→ `minimal_white`，第 2 行命中的是 `shop.bamboo_green.trial`。
+
+---
+
+## 9. Milestone 7 / Step 3（轻肉鸽三选一 + 像素 Boss + 动态阵型）交付说明（2026-11-28）
+
+### 9.1 玩法机制
+
+| 机制 | 触发条件 | 效果 |
+| :--- | :--- | :--- |
+| 三选一词条（关卡 `mechanics.roguePoolId` 非空时启用） | 击碎进度达 35% / 70%，或击碎带 `dropTag: 'buff_3choose1'` 的砖 | 引擎进入 `ROGUE_CHOICE` 阶段（物理天然暂停），弹出 3 张词条卡片；选择后立即生效并恢复战斗 |
+| 穿透强化（`PIERCE_PLUS`，3 层） | 词条生效后每次击碎砖块 | 场上所有球 `pierceCount += 1` |
+| 疾风弹速（`BALL_SPEED_UP`，3 层） | 词条生效时按比例缩放场上球速；新生成球额外乘 `ballSpeedMultiplier()` | 球速逐层 +6%，撞击更密集 |
+| 加宽挡板（`PADDLE_WIDE`，3 层） | 词条生效时 | 挡板宽度每层 +14px，上限 168px |
+| 精准充能（`PRECISE_CHARGE_FAST`，2 层） | 词条生效后的精准接球 | Fever 能量增量 ×(1 + 0.5×层数) |
+| 爆破扩张（`BLAST_RADIUS_UP`，1 层） | 词条生效后的炸弹冲击波 | 爆炸半径 1 → 2（5×5） |
+| 先手连发（`EXTRA_START_BALLS`，2 层） | 词条生效时 / 开局发球时 | 每层额外多发 2 颗球（左右各偏 8°） |
+| 像素 Boss（`mechanics.bossMode` 或网格存在 `dropTag: 'boss_core'` 的砖） | 战斗中 | 护盾（本体血量 30%）优先承担 `ceil(damage×0.5)`；本体血量按 3 阶段推进；击碎后派发 `BOSS_DEFEATED` |
+| 旋转靶心（`mechanics.rotationSpeedDegPerSec`） | 战斗中每累计 90° | 目标区域整体顺时针旋转 90°，渲染层按 `consumeBrickLayoutDirty()` 整层重建 |
+
+### 9.2 关键设计与取舍
+
+1. **默认关闭，既有 20 关零干扰**：只有显式配置 `mechanics.roguePoolId` 的关卡才启用词条系统；`BUILTIN_LEVELS` 未配置任何 `mechanics`，因此 `npm run test:bot` 与 V1 基线**逐帧一致**（第 04/10/17/18/19/20 关耗时与破砖率完全相同）。
+2. **词条只改物理参数，不改判定结构**：所有效果都落成「乘性系数 / 加法常量 / 开关」，不引入新的碰撞分支，避免轨迹模型被破坏（Step 2 的 Fever 教训：任何改变破碎时序的改动都可能让机器人回归退化）。
+3. **三选一用独立 `GamePhase` 而非事件暂停**：`ROGUE_CHOICE` 阶段让 `update()` 的 `if (this.phase !== 'PLAYING') return;` 自然冻结物理，不额外维护暂停标志位，也不会与 `PAUSED`（用户暂停）语义混淆。
+4. **词条抽取零每帧分配**：`RogueSystem` 用复用缓冲 + `version()` 脏计数，GameEngine 据此缓存 `rogueSnapshot`，主循环不重建快照。
+5. **Boss 护盾在物理层结算**：护盾吸收量由 `PhysicsWorld.bossShieldAbsorb?()` 提供，物理层用 `damage - absorbed` 扣血，保证 `grid.hp` 与 Boss 血条**始终一致**，不会出现「血条与实际砖块血量对不上」。
+6. **旋转用格子置换而非物理位移**：`BrickGrid.rotateRegion()` 搬运 `BrickCell` 对象引用做 90° 置换，`hp / role / dropTag` 随砖块移动；确定性、无额外 GC，渲染层按脏标记整层重建（`mainThreadArcCalls` 仍为 0）。
+7. **演示关不进 `BUILTIN_LEVELS`**：Step 3 的 3 个演示关（轻肉鸽试炼 / 像素核心 / 旋转靶心）作为**可选挑战关**挂在内置 20 关之后，不改原关卡编号、不参与解锁进度、不影响 `test:bot`。
+
+### 9.3 交付物清单
+
+| 类别 | 文件 |
+| :--- | :--- |
+| 内核 | `src/game/core/RogueSystem.ts`（新）、`src/game/core/GameEngine.ts`、`src/game/core/BrickGrid.ts`、`src/game/core/PhysicsEngine.ts`、`src/game/core/types.ts`、`src/game/core/constants.ts` |
+| 关卡 | `src/game/levels/step3Levels.ts`（新）、`src/game/levels/LevelSchema.ts`（`toRuntimeConfig` 映射 mechanics） |
+| 渲染 / HUD | `src/game/render/IRenderer.ts`（快照加 `boss` / `rogue`）、`src/game/render/CanvasHudRenderer.ts`（Boss 血条 + 三选一卡片）、`src/game/platform/CanvasHitTester.ts`（`rogue.card.N` 命中区）、`src/app/HudController.ts`、`src/app/styles.css`、`index.html` |
+| 音频 | `src/game/audio/ProceduralSFX.ts`（5 个新音色）、`AudioLimiter.ts`、`IAudioEngine.ts`、`WebAudioEngine.ts` |
+| 外壳 | `src/app/main.ts`（Web 选关 + 三选一）、`src/wechat/main.ts`（微信三选一 + Step3 关）、`src/app/e2eProbe.ts`（只读状态 + `triggerRogueChoice()` 钩子）、`src/studio/StudioController.ts`（载入 Step3 演示关） |
+| 测试 | `src/game/core/__tests__/step3_rogue_boss.test.ts`（19 例）、`src/game/levels/__tests__/step3_levels.test.ts`（7 例）、`src/game/platform/__tests__/canvas_hit_tester.test.ts`（+6 例）、`src/game/render/__tests__/canvas_hud_renderer.test.ts`（+5 例）、`src/wechat/__tests__/wechat_runtime.test.ts`（+3 例）、`tests/e2e/game.spec.ts`（+1 条链路） |
+
+### 9.4 测试证据
+
+| 项目 | 数值 |
+| :--- | :--- |
+| 新增单测 | **40 例**（core 19 + levels 7 + platform 6 + render 5 + wechat 3） |
+| 单测总计 | **326 例全绿**（CP1 收尾时为 286 例） |
+| E2E | **7 条全绿**（新增第 7 条「Step3 链路：选到轻肉鸽关卡 → 三选一面板出现 → 选词条生效；Boss 关血条可见」） |
+| `npm run lint` | 零报错（`tsc -p tsconfig.core.json --noEmit` + `tsc --noEmit`） |
+| `npm run bench` | 199 球 / 3000 帧，平均 0.000ms、P95 0.000ms、最大 0.003ms、无 NaN |
+| `npm run test:bot` | **17/20 通关、最低破砖率 70.2%（第 09 关）、无 NaN 无 LOST**，与基线逐帧一致 |
+| `npm run build` | index.html 4.79KB / CSS 12.02KB（gzip 3.30KB）/ JS 180.15KB（gzip 53.15KB） |
+| `npm run build:wechat` | `dist-wechat/game.js` **163.44KB**，6 条禁用串全部未命中 |
+| 内核纯净度 | `src/game/core/` 禁用词命中 **0** |
+
+### 9.5 本轮踩坑记录（供后续复用）
+
+1. **`getStep3Level()` 越界语义要写进实现**：文档写「越界回退第 0 关」，实现却夹到末位，单测直接暴露。统一按 `getBuiltinLevel()` 的约定：越界（含负数）回退第 0 关。
+2. **Boss「无此关」与「已击败」要能区分**：快照用 `maxHp === 0` 表示本关没有 Boss，`active === false` 表示有 Boss 但已被击败。探针层据此把 `maxHp === 0` 转成 `null`，避免 E2E 误判。
+3. **掉落标签必须走 `cells` 路径**：`LevelSchema.toRuntimeConfig()` 走 cells 路径保留 `dropTag`；直接用 `BrickGrid.decodeRLE()` 会**丢弃** `dropTag`（RLE 协议本身不编码它）。Level Studio 载入 Step3 演示关时踩过这个坑。
+4. **击碎掉落砖会先把 `dropTag` 留在空位上**：`BrickGrid.damage()` 摧毁时只改 `role` / `hp`，不清 `dropTag`——这正是「击碎后仍能读到标签触发三选一」的实现基础。
+5. **三选一只在 `PLAYING` 阶段弹出**：E2E 里必须先发球再触发，否则 `update()` 提前返回，面板不出现。

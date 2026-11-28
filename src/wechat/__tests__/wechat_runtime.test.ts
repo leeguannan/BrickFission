@@ -610,6 +610,99 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
   /* 真机前瞻加固：右上角胶囊按钮的真实坐标避让                        */
   /* ---------------------------------------------------------------- */
 
+  /* ---------------------------------------------------------------- */
+  /* Milestone 7 / Step 3：三选一词条 + 像素 Boss（微信端仿真）          */
+  /* ---------------------------------------------------------------- */
+
+  it('载入 Step3 Boss 演示关：Boss 快照（血量 / 护盾 / 阶段）可读', () => {
+    const { app } = createApp();
+    app.loadStep3Level(1); // step3_boss
+    const boss = app.currentEngine.bossSnapshot;
+    assert.equal(boss.active, true);
+    assert.ok(boss.maxHp > 5);
+    assert.equal(boss.hp, boss.maxHp);
+    assert.ok(boss.shieldMaxHp > 0);
+    assert.equal(boss.phase, 1);
+    app.stop();
+  });
+
+  it('载入 Step3 轻肉鸽演示关：击碎掉落砖后弹出三选一卡片', () => {
+    const { app } = createApp();
+    app.loadStep3Level(0); // step3_rogue
+    const engine = app.currentEngine;
+    assert.equal(engine.rogueEnabled, true);
+
+    // 发球进入 PLAYING
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+    assert.equal(engine.currentPhase, 'PLAYING');
+
+    // 击碎带 buff_3choose1 标签的砖
+    const config = engine.grid;
+    let target = { col: -1, row: -1 };
+    for (let row = 0; row < config.rows && target.col < 0; row += 1) {
+      for (let col = 0; col < config.cols; col += 1) {
+        const cell = config.at(col, row);
+        if (cell && cell.dropTag === 'buff_3choose1') {
+          target = { col, row };
+          break;
+        }
+      }
+    }
+    assert.ok(target.col >= 0, '演示关应含 buff_3choose1 掉落砖');
+    config.damage(target.col, target.row, 99);
+    engine.onBrickDestroyed(target.col, target.row);
+    app.stepFrame(1 / 60);
+
+    assert.equal(engine.currentPhase, 'ROGUE_CHOICE');
+    assert.equal(engine.rogueSnapshot.pending, true);
+    assert.equal(engine.rogueSnapshot.options.length, 3);
+
+    // 第一张卡片的逻辑坐标（ROGUE_PANEL 居中排布）
+    const cardX = 56 + Math.round((608 - 560) / 2);
+    const cardY = 320 + 120;
+    assert.equal(app.hitTest(cardX + 280, cardY + 66), 'rogue.card.0');
+    app.stop();
+  });
+
+  it('点击三选一卡片后词条生效并恢复战斗', () => {
+    const { app } = createApp();
+    app.loadStep3Level(0);
+    const engine = app.currentEngine;
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+
+    const config = engine.grid;
+    let target = { col: -1, row: -1 };
+    for (let row = 0; row < config.rows && target.col < 0; row += 1) {
+      for (let col = 0; col < config.cols; col += 1) {
+        const cell = config.at(col, row);
+        if (cell && cell.dropTag === 'buff_3choose1') {
+          target = { col, row };
+          break;
+        }
+      }
+    }
+    config.damage(target.col, target.row, 99);
+    engine.onBrickDestroyed(target.col, target.row);
+    app.stepFrame(1 / 60);
+    assert.equal(engine.currentPhase, 'ROGUE_CHOICE');
+
+    const cardX = 56 + Math.round((608 - 560) / 2);
+    const cardY = 320 + 120;
+    const client = toClient(cardX + 280, cardY + 66);
+    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+
+    assert.equal(engine.currentPhase, 'PLAYING');
+    assert.equal(engine.rogueSnapshot.pending, false);
+    assert.equal(engine.rogueSnapshot.buffs.length, 1);
+    assert.equal(engine.rogueSnapshot.buffs[0]!.stacks, 1);
+    app.stop();
+  });
+
   it('长屏机型：真实胶囊坐标被映射到逻辑坐标，顶部按钮不与胶囊重叠', () => {
     const screen = { width: 393, height: 852 };
     const device = { left: 306, top: 51, right: 381, bottom: 83 };

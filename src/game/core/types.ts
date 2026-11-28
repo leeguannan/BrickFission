@@ -18,7 +18,8 @@ export type GamePhase =
   | 'PLAYING'     // 球飞行战斗中
   | 'PAUSED'      // 暂停
   | 'WON'         // 所有可破坏砖块清零
-  | 'LOST';       // 所有活跃球出界（可触发复活或重开）
+  | 'LOST'        // 所有活跃球出界（可触发复活或重开）
+  | 'ROGUE_CHOICE'; // Milestone 7 / Step 3：局内「三选一」词条选择中（战斗暂停）
 
 /* ------------------------------------------------------------------ */
 /* 砖块                                                                */
@@ -105,7 +106,13 @@ export type GameEvent =
     }
   | { type: 'PRECISE_CATCH'; offsetRatio: number; feverEnergy: number }
   | { type: 'FEVER_ACTIVATED'; durationSec: number }
-  | { type: 'FEVER_ENDED' };
+  | { type: 'FEVER_ENDED' }
+  // --- 追加扩展（Milestone 7 / Step 3：轻肉鸽三选一 + 像素 Boss）---
+  | { type: 'ROGUE_CHOICE_OFFERED'; options: RogueBuffId[] }
+  | { type: 'ROGUE_BUFF_TAKEN'; buff: RogueBuffId; stacks: number }
+  | { type: 'BOSS_HIT'; hp: number; maxHp: number; shieldHp: number; phase: number }
+  | { type: 'BOSS_PHASE_CHANGED'; phase: number }
+  | { type: 'BOSS_DEFEATED' };
 
 /** 事件类型名联合，便于消费方做 switch 穷尽检查。 */
 export type GameEventType = GameEvent['type'];
@@ -129,6 +136,77 @@ export interface FeverSnapshot {
   durationSec: number;
   /** Fever 期间的伤害倍率（未激活时为 1）。 */
   damageMultiplier: number;
+}
+
+/* ------------------------------------------------------------------ */
+/* Milestone 7 / Step 3：轻肉鸽词条与像素 Boss                          */
+/* ------------------------------------------------------------------ */
+
+/** 局内「三选一」词条 ID（全部为纯物理向，不引入新的宿主依赖）。 */
+export type RogueBuffId =
+  | 'PIERCE_PLUS'         // 穿透强化：每次击碎砖块给场上球附加穿透
+  | 'BALL_SPEED_UP'       // 弹速微增：全局球速小幅提升
+  | 'PADDLE_WIDE'         // 加宽挡板：挡板宽度增加
+  | 'PRECISE_CHARGE_FAST' // 精准接球加速充能：Fever 能量积累更快
+  | 'BLAST_RADIUS_UP'     // 爆破半径扩大：炸弹冲击波覆盖 5×5
+  | 'EXTRA_START_BALLS';  // 额外起始连发球：开局多发几颗球
+
+/** 一个词条的静态定义（展示用）。 */
+export interface RogueBuffDefinition {
+  id: RogueBuffId;
+  /** 展示名（中文）。 */
+  name: string;
+  /** 展示描述（中文，一句话）。 */
+  description: string;
+  /** 最大叠加上限。 */
+  maxStacks: number;
+}
+
+/** 当前生效的词条及其层数。 */
+export interface RogueBuffState {
+  id: RogueBuffId;
+  name: string;
+  description: string;
+  stacks: number;
+}
+
+/**
+ * 轻肉鸽状态快照（只读）。
+ *
+ * Web HUD、Canvas HUD（微信版）与 e2e 探针共用同一份数据。
+ */
+export interface RogueSnapshot {
+  /** 本关是否开启轻肉鸽（`mechanics.roguePoolId` 非空）。 */
+  enabled: boolean;
+  /** 是否正等待玩家选择（三选一弹窗展示中）。 */
+  pending: boolean;
+  /** 当前待选词条（`pending` 为 true 时有值）。 */
+  options: RogueBuffId[];
+  /** 已生效的词条列表。 */
+  buffs: RogueBuffState[];
+}
+
+/**
+ * 像素 Boss 状态快照（只读）。
+ *
+ * Boss 由 `dropTag === 'boss_core'` 的砖块标识；血条、护盾与阶段
+ * 由 Web HUD / Canvas HUD / 微信端共用。
+ */
+export interface BossSnapshot {
+  /** Boss 名称。 */
+  name: string;
+  /** 当前剩余血量（全部 Boss 核心砖血量之和）。 */
+  hp: number;
+  /** 最大血量。 */
+  maxHp: number;
+  /** 当前护盾剩余值。 */
+  shieldHp: number;
+  /** 护盾最大值。 */
+  shieldMaxHp: number;
+  /** 阶段（1~3，按剩余血量比例分档）。 */
+  phase: number;
+  /** Boss 是否仍在场上。 */
+  active: boolean;
 }
 
 /* ------------------------------------------------------------------ */
@@ -182,6 +260,25 @@ export interface RleSymbolSpec {
   colorIndex?: number;
 }
 
+/**
+ * 关卡机制配置（Milestone 7 / Step 3）。
+ *
+ * 与 `src/game/levels/LevelSchema.ts` 的 `LevelMechanicsConfig` 同构，
+ * 但内核不依赖关卡层（避免 core → levels 的反向依赖），因此在此定义最小契约。
+ */
+export interface LevelMechanicsRuntime {
+  /** 轻肉鸽词条池 ID；为空表示本关不开启三选一。 */
+  roguePoolId?: string;
+  /** 是否为 Boss 关（网格内应存在 `boss_core` 核心砖）。 */
+  bossMode?: boolean;
+  /** 旋转靶心的角速度（度/秒），按 90° 步进离散旋转。 */
+  rotationSpeedDegPerSec?: number;
+  /** 旋转靶心区域边长（格），奇数保证中心对称。 */
+  rotationSize?: number;
+  /** 默认球速（关卡级覆写）。 */
+  defaultBallSpeed?: number;
+}
+
 /** Milestone 1 内核直接消费的关卡描述（不依赖 Milestone 3 的 `LevelSchema.ts`）。 */
 export interface LevelRuntimeConfig {
   id: string;
@@ -196,6 +293,8 @@ export interface LevelRuntimeConfig {
   palette?: Record<string, RleSymbolSpec>;
   /** 开局技能存量。 */
   initialSkills?: Partial<SkillInventory>;
+  /** 关卡机制配置（轻肉鸽 / Boss / 旋转靶心）。 */
+  mechanics?: LevelMechanicsRuntime;
 }
 
 /* ------------------------------------------------------------------ */

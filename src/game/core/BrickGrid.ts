@@ -279,6 +279,63 @@ export class BrickGrid {
     return { damaged: true, destroyed: false, hp: cell.hp };
   }
 
+  /* ---------------------------------------------------------------- */
+  /* 动态阵型（Step 3 旋转靶心）                                        */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 把 `size × size` 区域整体顺时针旋转 90°（格子级置换）。
+   *
+   * 用于 Step 3 的「旋转靶心」：旋转是**离散步进**（每次 90°），
+   * 因此不引入插值误差，物理判定完全确定性，回归可复现。
+   *
+   * 旋转只搬运格子对象（砖块的血量 / 角色 / 掉落标签随砖块一起移动），
+   * 旋转后重建可破坏砖索引表（低频操作，O(总格数) 可接受）。
+   *
+   * @param col0 区域左上角列（越界会被夹紧）。
+   * @param row0 区域左上角行（越界会被夹紧）。
+   * @param size 区域边长（< 2 时不做任何事）。
+   * @returns 是否真的执行了旋转。
+   */
+  rotateRegion(col0: number, row0: number, size: number): boolean {
+    if (size < 2) return false;
+    const c0 = Math.max(0, Math.min(this.cols - size, Math.floor(col0)));
+    const r0 = Math.max(0, Math.min(this.rows - size, Math.floor(row0)));
+    if (this.cols - c0 < size || this.rows - r0 < size) return false;
+
+    // 1) 取出区域内的格子引用（保持对象身份，血量 / 标签随砖块移动）。
+    const scratch: BrickCell[] = new Array<BrickCell>(size * size);
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        scratch[r * size + c] = this.cells[(r0 + r) * this.cols + (c0 + c)]!;
+      }
+    }
+    // 2) 顺时针 90°：新位置 (c, r) ← 旧位置 (size - 1 - r, c)。
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        this.cells[(r0 + r) * this.cols + (c0 + c)] = scratch[(size - 1 - r) * size + c]!;
+      }
+    }
+    // 3) 重建可破坏砖索引表。
+    this.rebuildDestructible();
+    return true;
+  }
+
+  /** 重建可破坏砖索引表与计数（旋转 / 批量搬移后调用）。 */
+  private rebuildDestructible(): void {
+    this.destructible.length = 0;
+    this.destructibleSlot.fill(-1);
+    const total = this.cols * this.rows;
+    for (let i = 0; i < total; i++) {
+      const cell = this.cells[i]!;
+      if (isBreakableRole(cell.role)) {
+        this.destructibleSlot[i] = this.destructible.length;
+        this.destructible.push(i);
+      }
+    }
+    this.remainingBreakableCount = this.destructible.length;
+  }
+
   /** 从可破坏砖列表中移除（swap-remove，保持 O(1)）。 */
   private removeDestructible(flatIndex: number): void {
     const slot = this.destructibleSlot[flatIndex] ?? -1;

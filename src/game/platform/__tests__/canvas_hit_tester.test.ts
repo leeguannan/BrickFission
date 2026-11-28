@@ -16,7 +16,9 @@ import {
   CanvasHitTester,
   buildHudRegions,
   buildModalRegions,
+  buildRogueRegions,
   buildShopRegions,
+  bossBarRect,
   computeContainViewport,
   computeHudLayout,
   feverBarRect,
@@ -24,6 +26,7 @@ import {
   mapDeviceLengthToLogical,
   mapDeviceRectToLogical,
   mapDeviceYToLogical,
+  rectsOverlap,
   skillButtonCenterY,
   skillButtonRects,
   type HudHitRegion,
@@ -260,4 +263,58 @@ test('胶囊避让 · 设备矩形映射到逻辑坐标（含黑边偏移）', (
   assert.ok(Math.abs(mapDeviceLengthToLogical(100, viewport) - 100 / viewport.scale) < 1e-9);
   // 纵坐标映射扣除偏移。
   assert.ok(Math.abs(mapDeviceYToLogical(viewport.offsetY, viewport)) < 1e-9);
+});
+
+/* ------------------------------------------------------------------ */
+/* Milestone 7 / Step 3：三选一卡片命中区 + Boss 血条                     */
+/* ------------------------------------------------------------------ */
+
+test('Step 3 命中区 · 三选一卡片热区数量与 id 稳定', () => {
+  const layout = computeHudLayout({ safeAreaTop: 100 });
+  const regions = buildRogueRegions(layout, ['PIERCE_PLUS', 'BALL_SPEED_UP', 'PADDLE_WIDE']);
+  assert.deepEqual(ids(regions), ['rogue.card.0', 'rogue.card.1', 'rogue.card.2']);
+});
+
+test('Step 3 命中区 · 三选一卡片热区两两不重叠且不超过 3 张', () => {
+  const layout = computeHudLayout({ safeAreaTop: 100 });
+  const regions = buildRogueRegions(layout, ['A', 'B', 'C', 'D', 'E']);
+  assert.equal(regions.length, 3);
+  const result = new CanvasHitTester({ safeAreaTop: 100 });
+  result.setOverlay(regions);
+  assert.deepEqual(result.validate().overlaps, []);
+});
+
+test('Step 3 命中区 · 三选一卡片热区不落入胶囊区与底部 Banner 禁区', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100, bannerVisible: true });
+  const regions = buildRogueRegions(tester.layout, ['A', 'B', 'C']);
+  tester.setOverlay(regions);
+  assert.deepEqual(tester.validate().forbidden, []);
+});
+
+test('Step 3 命中区 · 三选一卡片热区与 HUD 常驻区不重叠', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  const regions = buildRogueRegions(tester.layout, ['A', 'B', 'C']);
+  tester.setOverlay(regions);
+  const result = tester.validate();
+  assert.deepEqual(result.overlaps, []);
+});
+
+test('Step 3 命中区 · Boss 血条位于 Fever 条之下且不落入胶囊区', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  const bar = bossBarRect(tester.layout);
+  const fever = feverBarRect(tester.layout);
+  assert.ok(bar.y >= fever.y + fever.height);
+  assert.ok(bar.x > 0 && bar.width > 0);
+  assert.ok(!rectsOverlap(bar, tester.capsule));
+});
+
+test('Step 3 命中区 · 点击三选一卡片返回 rogue 热区，未命中返回 null', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  const regions = buildRogueRegions(tester.layout, ['A', 'B', 'C']);
+  tester.setOverlay(regions);
+  const card = regions[1]!;
+  const hit = tester.hitTest(card.x + card.width / 2, card.y + card.height / 2);
+  assert.equal(hit?.id, 'rogue.card.1');
+  assert.equal(hit?.kind, 'rogue');
+  assert.equal(tester.hitTest(2, HEIGHT - 2), null);
 });

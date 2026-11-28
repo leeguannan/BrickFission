@@ -219,6 +219,136 @@ body {
 }
 
 /* ------------------------------------------------------------------ */
+/* Milestone 7 / Step 3：Boss 血条                                     */
+/* ------------------------------------------------------------------ */
+
+.boss-bar {
+  top: calc(11.5% + 8px);
+  left: 12%;
+  right: 12%;
+  height: 14px;
+  border-radius: 7px;
+  background: rgba(10, 8, 30, 0.75);
+  border: 1px solid rgba(255, 122, 84, 0.4);
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.boss-bar.visible {
+  opacity: 1;
+}
+
+.boss-track {
+  position: absolute;
+  inset: 1px;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.boss-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  width: 100%;
+  background: linear-gradient(90deg, #ff5f5f, #ff9a4d);
+  transition: width 0.12s linear;
+}
+
+.boss-shield-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #7dd3fc, #4ecdc4);
+  opacity: 0.95;
+  transition: width 0.12s linear;
+}
+
+.boss-label {
+  position: absolute;
+  right: 8px;
+  top: -16px;
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: #ffb08a;
+  opacity: 0.95;
+}
+
+/* ------------------------------------------------------------------ */
+/* Milestone 7 / Step 3：三选一词条面板                                  */
+/* ------------------------------------------------------------------ */
+
+.rogue-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(4, 6, 20, 0.72);
+  z-index: 40;
+}
+
+.rogue-panel.hidden {
+  display: none;
+}
+
+.rogue-card-box {
+  width: 86%;
+  padding: 18px 16px 20px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(18, 22, 54, 0.96), rgba(10, 12, 34, 0.96));
+  border: 1px solid rgba(255, 214, 102, 0.45);
+  box-shadow: 0 0 26px rgba(255, 214, 102, 0.18);
+}
+
+.rogue-title {
+  margin: 0 0 14px;
+  text-align: center;
+  font-size: 18px;
+  letter-spacing: 3px;
+  color: #ffd166;
+}
+
+.rogue-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rogue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(125, 211, 252, 0.35);
+  background: rgba(20, 30, 66, 0.9);
+  color: #eaf2ff;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.rogue-card:hover {
+  border-color: rgba(255, 214, 102, 0.8);
+}
+
+.rogue-card-name {
+  font-size: 16px;
+  letter-spacing: 1px;
+  color: #ffd166;
+}
+
+.rogue-card-desc {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #9fb3d9;
+}
+
+/* ------------------------------------------------------------------ */
 /* 左侧技能列（逻辑 x24~110, y800~1020）                                */
 /* ------------------------------------------------------------------ */
 

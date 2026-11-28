@@ -59,6 +59,31 @@ export interface PhysicsWorld {
    */
   feverDamageMultiplier?(): number;
   /**
+   * 新球初速倍率（Milestone 7 / Step 3 · 词条「疾风弹速」）。
+   *
+   * 仅作用于**新生成**的球（初始发球 / 连发 / 分裂 / 复活），
+   * 不会加速场上已有的球 —— 这样不会在关卡中途改写球的轨迹，
+   * 保证同一关卡的物理过程仍然是可复现的。
+   * 未开启该词条时必须返回 1（默认值）。
+   */
+  ballSpeedMultiplier?(): number;
+  /**
+   * Boss 护盾吸收（Milestone 7 / Step 3 · 像素 Boss）。
+   *
+   * @param col 砖块列
+   * @param row 砖块行
+   * @param damage 本次原始伤害
+   * @returns 本次伤害中被护盾吸收的部分（0 表示该砖没有护盾）。
+   */
+  bossShieldAbsorb?(col: number, row: number, damage: number): number;
+  /**
+   * 砖块受击回调（Milestone 7 / Step 3 · Boss 受击反馈）。
+   *
+   * 与 `onBrickDestroyed` 互补：这里**包含未摧毁**的受击，
+   * 参数 `damage` 为实际扣除的血量（已扣除护盾吸收部分）。
+   */
+  onBrickDamaged?(col: number, row: number, damage: number, hp: number, destroyed: boolean): void;
+  /**
    * 特殊砖（BOMB / PRISM / CORE）被击碎后的回调（Milestone 5 / Step 2）。
    *
    * 可选实现：未提供时特殊砖退化为「仅摧毁」的普通砖，行为向后兼容。
@@ -148,6 +173,9 @@ export class PhysicsEngine {
   /** 激活一颗球；池满时返回 null（调用方负责溢出处理）。 */
   spawnBall(x: number, y: number, vx: number, vy: number, radius = BALL_RADIUS): Ball | null {
     if (this.activeBallCount >= this.maxBalls) return null;
+    // 词条「疾风弹速」：只放大**新球**的初速，不影响场上已有球。
+    const speedMultiplier = this.world.ballSpeedMultiplier?.() ?? 1;
+    const speed = Number.isFinite(speedMultiplier) && speedMultiplier > 0 ? speedMultiplier : 1;
     for (let i = 0; i < this.balls.length; i++) {
       const ball = this.balls[i];
       if (!ball || ball.active) continue;
@@ -155,8 +183,8 @@ export class PhysicsEngine {
       ball.id = this.nextBallId++;
       ball.x = x;
       ball.y = y;
-      ball.vx = vx;
-      ball.vy = vy;
+      ball.vx = vx * speed;
+      ball.vy = vy * speed;
       ball.radius = radius;
       ball.pierceCount = 0;
       ball.bouncesSinceBrick = 0;
@@ -366,9 +394,14 @@ export class PhysicsEngine {
       const baseDamage = this.world.damageMultiplier();
       const feverMultiplier = this.world.feverDamageMultiplier?.() ?? 1;
       const isDamaged = cell.maxHp > 0 && cell.hp < cell.maxHp;
-      const damage = isDamaged ? Math.max(baseDamage, feverMultiplier) : baseDamage;
+      const rawDamage = isDamaged ? Math.max(baseDamage, feverMultiplier) : baseDamage;
+      // Boss 护盾（Step 3）：先由护盾吸收一部分，剩余部分才真正扣血，
+      // 这样 `grid` 里的砖块血量与 Boss 血条读数始终一致。
+      const absorbed = this.world.bossShieldAbsorb?.(best.col, best.row, rawDamage) ?? 0;
+      const damage = Math.max(0, rawDamage - absorbed);
       const result = grid.damage(best.col, best.row, damage);
       if (result.damaged) {
+        this.world.onBrickDamaged?.(best.col, best.row, damage, result.hp, result.destroyed);
         if (result.destroyed) {
           // Fever 期间连击计数翻倍（连击是纯表现层数值，不参与物理判定）。
           this.combo += feverMultiplier > 1 ? FEVER_COMBO_BONUS : 1;

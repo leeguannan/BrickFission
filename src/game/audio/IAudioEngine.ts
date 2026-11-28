@@ -51,6 +51,18 @@ export interface IAudioEngine {
   /** Fever 状态切换（驱动 BGM Fever 层与 Pad 明暗）。 */
   setFever(active: boolean): void;
 
+  /* ---------------- Milestone 7 / Step 3 ---------------- */
+  /** 三选一弹出提示音（上行三音琶音）。 */
+  playRogueOffer(): void;
+  /** 三选一选定确认音。 */
+  playRoguePick(): void;
+  /** Boss 受击闷响。 */
+  playBossHit(): void;
+  /** Boss 阶段切换警报音。 */
+  playBossPhase(): void;
+  /** Boss 被击败爆裂音。 */
+  playBossDefeated(): void;
+
   /** 每帧驱动（BGM lookahead 调度器）。 */
   update(dt: number): void;
   /** 释放全部音频资源。 */
@@ -78,6 +90,11 @@ export class NullAudioEngine implements IAudioEngine {
   playFeverActivate(): void {}
   playFeverEnd(): void {}
   setFever(_active: boolean): void {}
+  playRogueOffer(): void {}
+  playRoguePick(): void {}
+  playBossHit(): void {}
+  playBossPhase(): void {}
+  playBossDefeated(): void {}
   update(_dt: number): void {}
   dispose(): void {}
 }

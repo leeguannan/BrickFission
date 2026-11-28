@@ -403,6 +403,193 @@ export class ProceduralSFX {
   /* ---------------------------------------------------------------- */
 
   /** 单音拨弦：指定起音时间、时长、波形与峰值。 */
+  /* ---------------------------------------------------------------- */
+  /* Milestone 7 / Step 3：词条与 Boss 音效                            */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 三选一弹出：上行三音琶音（提示「该做选择了」）。
+   *
+   * 单声部 + 多振荡器（`autoReleaseGroup` 保证 acquire/release 一一对应）。
+   */
+  playRogueOffer(): void {
+    if (!this.limiter.tryAcquire('rogue')) return;
+    const ctx = this.limiter.ctx;
+    const now = ctx.currentTime;
+
+    const voice = ctx.createGain();
+    voice.connect(this.limiter.input);
+    voice.gain.setValueAtTime(0.001, now);
+    voice.gain.linearRampToValueAtTime(0.16, now + 0.03);
+    voice.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+
+    const oscs: OscillatorNode[] = [];
+    const specs: Array<[number, number]> = [
+      [523.25, now],
+      [659.25, now + 0.09],
+      [783.99, now + 0.18],
+    ];
+    for (const [freq, when] of specs) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      const oscGain = ctx.createGain();
+      oscGain.gain.setValueAtTime(0, when);
+      oscGain.gain.linearRampToValueAtTime(1, when + 0.012);
+      oscGain.gain.exponentialRampToValueAtTime(0.001, when + 0.42);
+      osc.connect(oscGain);
+      oscGain.connect(voice);
+      osc.start(when);
+      osc.stop(when + 0.44);
+      oscs.push(osc);
+    }
+    this.autoReleaseGroup(oscs, voice);
+  }
+
+  /** 三选一选定：明亮双音确认。 */
+  playRoguePick(): void {
+    if (!this.limiter.tryAcquire('rogue')) return;
+    const ctx = this.limiter.ctx;
+    const now = ctx.currentTime;
+
+    const voice = ctx.createGain();
+    voice.connect(this.limiter.input);
+    voice.gain.setValueAtTime(0.001, now);
+    voice.gain.linearRampToValueAtTime(0.18, now + 0.02);
+    voice.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+
+    const oscs: OscillatorNode[] = [];
+    const specs: Array<[number, number]> = [
+      [880, now],
+      [1174.66, now + 0.07],
+    ];
+    for (const [freq, when] of specs) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      const oscGain = ctx.createGain();
+      oscGain.gain.setValueAtTime(0, when);
+      oscGain.gain.linearRampToValueAtTime(1, when + 0.01);
+      oscGain.gain.exponentialRampToValueAtTime(0.001, when + 0.3);
+      osc.connect(oscGain);
+      oscGain.connect(voice);
+      osc.start(when);
+      osc.stop(when + 0.32);
+      oscs.push(osc);
+    }
+    this.autoReleaseGroup(oscs, voice);
+  }
+
+  /** Boss 受击：低频闷响（短促、带噪声质感）。 */
+  playBossHit(): void {
+    if (!this.limiter.tryAcquire('boss')) return;
+    const ctx = this.limiter.ctx;
+    const now = ctx.currentTime;
+
+    const voice = ctx.createGain();
+    voice.connect(this.limiter.input);
+    voice.gain.setValueAtTime(0.001, now);
+    voice.gain.linearRampToValueAtTime(0.2, now + 0.008);
+    voice.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+
+    const oscs: OscillatorNode[] = [];
+    const osc = ctx.createOscillator();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(180, now);
+    osc.frequency.exponentialRampToValueAtTime(70, now + 0.2);
+    const oscGain = ctx.createGain();
+    oscGain.gain.value = 0.7;
+    osc.connect(oscGain);
+    oscGain.connect(voice);
+    osc.start(now);
+    osc.stop(now + 0.22);
+    oscs.push(osc);
+    this.autoReleaseGroup(oscs, voice);
+  }
+
+  /** Boss 阶段切换：警戒式上行锯齿。 */
+  playBossPhase(): void {
+    if (!this.limiter.tryAcquire('boss')) return;
+    const ctx = this.limiter.ctx;
+    const now = ctx.currentTime;
+
+    const voice = ctx.createGain();
+    voice.connect(this.limiter.input);
+    voice.gain.setValueAtTime(0.001, now);
+    voice.gain.linearRampToValueAtTime(0.2, now + 0.04);
+    voice.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+
+    const oscs: OscillatorNode[] = [];
+    const specs: Array<[number, number]> = [
+      [220, now],
+      [330, now + 0.14],
+      [440, now + 0.28],
+    ];
+    for (const [freq, when] of specs) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.value = freq;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 1600;
+      const oscGain = ctx.createGain();
+      oscGain.gain.setValueAtTime(0, when);
+      oscGain.gain.linearRampToValueAtTime(1, when + 0.02);
+      oscGain.gain.exponentialRampToValueAtTime(0.001, when + 0.34);
+      osc.connect(filter);
+      filter.connect(oscGain);
+      oscGain.connect(voice);
+      osc.start(when);
+      osc.stop(when + 0.36);
+      oscs.push(osc);
+    }
+    this.autoReleaseGroup(oscs, voice);
+  }
+
+  /** Boss 被击败：爆裂下行。 */
+  playBossDefeated(): void {
+    if (!this.limiter.tryAcquire('boss')) return;
+    const ctx = this.limiter.ctx;
+    const now = ctx.currentTime;
+
+    const voice = ctx.createGain();
+    voice.connect(this.limiter.input);
+    voice.gain.setValueAtTime(0.001, now);
+    voice.gain.linearRampToValueAtTime(0.24, now + 0.02);
+    voice.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+
+    const oscs: OscillatorNode[] = [];
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(660, now);
+    osc.frequency.exponentialRampToValueAtTime(80, now + 0.8);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(2400, now);
+    filter.frequency.exponentialRampToValueAtTime(400, now + 0.8);
+    osc.connect(filter);
+    filter.connect(voice);
+    osc.start(now);
+    osc.stop(now + 0.82);
+    oscs.push(osc);
+
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(110, now);
+    sub.frequency.exponentialRampToValueAtTime(45, now + 0.7);
+    const subGain = ctx.createGain();
+    subGain.gain.setValueAtTime(0.001, now);
+    subGain.gain.linearRampToValueAtTime(0.9, now + 0.02);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
+    sub.connect(subGain);
+    subGain.connect(voice);
+    sub.start(now);
+    sub.stop(now + 0.78);
+    oscs.push(sub);
+
+    this.autoReleaseGroup(oscs, voice);
+  }
+
   private pluck(
     freq: number,
     when: number,

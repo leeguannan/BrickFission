@@ -299,6 +299,80 @@ export const FEVER_DAMAGE_MULTIPLIER = 2;
 export const FEVER_COMBO_BONUS = 2;
 
 /* ------------------------------------------------------------------ */
+/* Milestone 7 / Step 3：轻肉鸽词条与像素 Boss                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 三选一词条的触发阈值（按**已击碎比例**）。
+ *
+ * - 0.35：击碎 35% 的可破坏砖时触发一次；
+ * - 0.70：击碎 70% 时触发第二次。
+ *
+ * 只有关卡显式配置 `mechanics.roguePoolId` 时才会检查；
+ * 既有 20 关内置关卡不含该配置 → 100% 不触发，回归基线逐帧一致。
+ */
+export const ROGUE_TRIGGER_RATIOS: readonly number[] = [0.35, 0.7];
+
+/** 三选一每次展示的候选数量。 */
+export const ROGUE_CHOICE_OPTION_COUNT = 3;
+
+/** 词条「穿透强化」：每层每次击碎砖块附加的穿透次数。 */
+export const ROGUE_PIERCE_PER_STACK = 1;
+
+/** 词条「疾风弹速」：每层提供的球速增量（比例）。 */
+export const ROGUE_BALL_SPEED_PER_STACK = 0.06;
+
+/** 词条「加宽挡板」：每层增加的挡板宽度（逻辑像素）。 */
+export const ROGUE_PADDLE_WIDTH_PER_STACK = 14;
+
+/** 词条「加宽挡板」：挡板宽度上限（逻辑像素）。 */
+export const ROGUE_PADDLE_WIDTH_MAX = 168;
+
+/** 词条「精准充能」：每层提供的 Fever 能量增量（比例）。 */
+export const ROGUE_PRECISE_CHARGE_PER_STACK = 0.5;
+
+/** 词条「爆破扩张」：叠加后的炸弹冲击波半径（格）。 */
+export const ROGUE_BLAST_RADIUS_MAX = 2;
+
+/** 词条「先手连发」：每层额外多发的起始球数量。 */
+export const ROGUE_EXTRA_START_BALLS_PER_STACK = 2;
+
+/** 掉落标签：击碎带该标签的砖会立即触发一次三选一。 */
+export const ROGUE_DROP_TAG = 'buff_3choose1';
+
+/** Boss 核心砖的掉落标签。 */
+export const BOSS_DROP_TAG = 'boss_core';
+
+/**
+ * Boss 护盾占最大血量的比例（血条上单独显示）。
+ * 例：Boss 本体 30 血 → 护盾 9 血（round(30 * 0.3)）。
+ */
+export const BOSS_SHIELD_RATIO = 0.3;
+
+/**
+ * Boss 护盾吸收伤害的比例（向上取整）。
+ *
+ * 护盾存续时，每次受击伤害的 `ceil(damage * 0.5)` 点由护盾承担，
+ * 剩余部分才计入 Boss 本体；护盾归零后伤害全部进入本体。
+ * 例：伤害 1 → 护盾承担 1（本体不掉血）；伤害 2 → 护盾承担 1、本体承担 1。
+ */
+export const BOSS_SHIELD_ABSORB_RATIO = 0.5;
+
+/** Boss 阶段数（按剩余血量比例均分）。 */
+export const BOSS_PHASE_COUNT = 3;
+
+/** Boss 默认名称。 */
+export const BOSS_DEFAULT_NAME = '像素核心';
+
+/**
+ * 旋转靶心的默认区域边长（格）；`mechanics.rotationSize` 可覆盖。
+ */
+export const ROTATION_DEFAULT_SIZE = 6;
+
+/** 旋转靶心默认起始行（网格顶部往下第几行开始）。 */
+export const ROTATION_DEFAULT_ROW = 2;
+
+/* ------------------------------------------------------------------ */
 /* 物理工具常量                                                        */
 /* ------------------------------------------------------------------ */
 /** 位置推出时附加的微小间隙，避免下一帧立即重复接触。 */

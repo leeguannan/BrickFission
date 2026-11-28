@@ -324,6 +324,58 @@ test.describe('碎砖大裂变 · 端到端', () => {
     expect(state.totalBreakable).toBeGreaterThan(0);
   });
 
+  test('7. Step3 链路：选到轻肉鸽关卡 → 三选一面板出现 → 选词条生效；Boss 关血条可见', async ({ page }) => {
+    const errors = await boot(page);
+
+    // 切到 Step3 轻肉鸽演示关（内置 20 关之后的第一个可选挑战关）
+    await page.selectOption('#level-select', '20');
+    await page.waitForTimeout(200);
+    let state = await readState(page);
+    expect(state.levelIndex).toBe(20);
+    expect(state.rogue.enabled).toBe(true);
+    expect(state.boss).toBeNull();
+
+    // 先发球进入 PLAYING（三选一只在战斗阶段弹出）
+    await pressAt(page, 360, 600);
+    await release(page);
+    await expect.poll(async () => (await readState(page)).phase).toBe('PLAYING');
+
+    // 确定性触发三选一（探针钩子只改运行时内存态）
+    await page.evaluate(() => {
+      window.__BF_TEST__?.triggerRogueChoice();
+    });
+    await expect.poll(async () => (await readState(page)).phase).toBe('ROGUE_CHOICE');
+    state = await readState(page);
+    expect(state.rogue.pending).toBe(true);
+    expect(state.rogue.options).toHaveLength(3);
+
+    // 三选一面板可见，且给出 3 张卡片
+    await expect(page.locator('#rogue-panel')).toBeVisible();
+    await expect(page.locator('#rogue-panel .rogue-card')).toHaveCount(3);
+
+    // 选中第一张卡片 → 词条生效并恢复战斗
+    await page.locator('#rogue-panel .rogue-card').first().click();
+    await expect.poll(async () => (await readState(page)).phase).toBe('PLAYING');
+    state = await readState(page);
+    expect(state.rogue.pending).toBe(false);
+    expect(state.rogue.buffs).toHaveLength(1);
+    expect(state.rogue.buffs[0]!.stacks).toBe(1);
+
+    // 切到 Step3 Boss 演示关 → Boss 血条可见
+    await page.selectOption('#level-select', '21');
+    await page.waitForTimeout(200);
+    state = await readState(page);
+    expect(state.levelIndex).toBe(21);
+    expect(state.boss).not.toBeNull();
+    expect(state.boss!.active).toBe(true);
+    expect(state.boss!.maxHp).toBeGreaterThan(5);
+    expect(state.boss!.shieldMaxHp).toBeGreaterThan(0);
+    await expect(page.locator('#boss-bar')).toHaveClass(/visible/);
+    await expect(page.locator('#boss-label')).toContainText('像素核心');
+
+    expect(errors).toEqual([]);
+  });
+
   test('6. Step2 状态探针：Fever 只读状态可读、能量条常驻 DOM、特殊砖笔刷存在', async ({ page }) => {
     const errors = await boot(page);
 

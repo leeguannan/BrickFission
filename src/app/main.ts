@@ -12,7 +12,8 @@ import {
   WORLD_WIDTH,
 } from '../game/core/constants.js';
 import { GameEngine } from '../game/core/GameEngine.js';
-import type { GameEvent } from '../game/core/types.js';
+import type { GameEvent, RogueBuffId } from '../game/core/types.js';
+import { findRogueBuff } from '../game/core/RogueSystem.js';
 import { WebAudioEngine } from '../game/audio/WebAudioEngine.js';
 import type { IAudioEngine } from '../game/audio/IAudioEngine.js';
 import {
@@ -49,6 +50,11 @@ import {
   BUILTIN_LEVEL_COUNT,
   getBuiltinRuntimeConfig,
 } from '../game/levels/builtinLevels.js';
+import {
+  STEP3_DEMO_LEVEL_COUNT,
+  STEP3_DEMO_LEVELS,
+  getStep3RuntimeConfig,
+} from '../game/levels/step3Levels.js';
 import { StudioController } from '../studio/StudioController.js';
 import '../studio/studio.css';
 import { HudController } from './HudController.js';
@@ -144,9 +150,9 @@ class GameApp {
     this.applySafeArea(metrics);
 
     this.hud.fillLevelSelect(
-      BUILTIN_LEVELS.map((d) => d.name),
+      this.levelSelectNames(),
       this.levelIndex,
-      this.save.unlockedLevel,
+      this.selectableLevelCount(),
     );
     this.hud.fillSkinSelect(SKIN_LABELS, this.save.selectedPaddleSkin, this.save.unlockedSkins);
     this.bindStudioButton();
@@ -280,11 +286,15 @@ class GameApp {
       muted: this.muted,
       // Milestone 5 / Step 2：Fever 快照（可选字段，渲染层据此绘制拖尾与边框光效）
       fever: e.feverSnapshot,
+      // Milestone 7 / Step 3：Boss / 三选一快照（可选字段，向后兼容）
+      boss: e.bossSnapshot,
+      rogue: e.rogueSnapshot,
     };
     const data: RenderContextData = {
       engineState: this.snapshot,
       dirtyBricks: this.dirtyBricks,
-      fullRebuildBricks: false,
+      // 旋转靶心会把砖块搬到别的格子，增量重绘无法表达 → 需要整层重建。
+      fullRebuildBricks: e.consumeBrickLayoutDirty(),
     };
     this.renderer.render(data, dt);
   }
@@ -381,9 +391,52 @@ class GameApp {
         this.audio.playFeverEnd();
         this.audio.setFever(false);
         break;
+      /* ---------------- Milestone 7 / Step 3 ---------------- */
+      case 'ROGUE_CHOICE_OFFERED':
+        this.audio.playRogueOffer();
+        this.renderer.triggerScreenShake(8, 240);
+        this.showRogueChoice(event.options);
+        break;
+      case 'ROGUE_BUFF_TAKEN':
+        this.audio.playRoguePick();
+        this.renderer.triggerScreenShake(6, 200);
+        break;
+      case 'BOSS_HIT':
+        this.audio.playBossHit();
+        break;
+      case 'BOSS_PHASE_CHANGED':
+        this.audio.playBossPhase();
+        this.renderer.triggerScreenShake(14, 360);
+        break;
+      case 'BOSS_DEFEATED':
+        this.audio.playBossDefeated();
+        this.renderer.triggerScreenShake(18, 480);
+        this.adapter.vibrateShort('heavy');
+        break;
       default:
         break;
     }
+  }
+
+  /**
+   * Milestone 7 / Step 3：弹出「三选一」词条面板。
+   *
+   * 词条名称/描述来自核心的 `ROGUE_BUFF_CATALOG`（单一真相源），
+   * 选中后回调引擎 `chooseRogueBuff()` 立即生效并恢复战斗。
+   */
+  private showRogueChoice(options: readonly string[]): void {
+    const cards = options.map((id) => {
+      const def = findRogueBuff(id as RogueBuffId);
+      return {
+        id,
+        name: def ? def.name : id,
+        description: def ? def.description : '',
+      };
+    });
+    this.hud.showRogueChoice(cards, (id) => {
+      this.hud.hideRogueChoice();
+      this.engine.chooseRogueBuff(id as RogueBuffId);
+    });
   }
 
   /**
@@ -538,7 +591,9 @@ class GameApp {
    * @param doubled 是否已通过激励广告把金币翻倍（翻倍后不再提供"翻倍"入口）。
    */
   private showWinModal(elapsedSec: number, baseCoins: number, doubled: boolean): void {
-    const hasNext = !this.playingCustom && this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
+    const hasNext =
+      !this.playingCustom &&
+      this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
     const body = doubled
       ? `基础奖励 ${baseCoins} 金币已翻倍，额外到账 ${baseCoins} 金币（当前 ${this.save.coins} 金币）`
       : `用时 ${elapsedSec.toFixed(1)} 秒 · 获得 ${baseCoins} 金币 · 剩余灰墙不计入目标`;
@@ -685,16 +740,41 @@ class GameApp {
     }
   }
 
+  /** 选关下拉的完整列表：20 关内置关 + Step 3 演示关（挑战关，始终可选）。 */
+  private levelSelectNames(): string[] {
+    const names = BUILTIN_LEVELS.map((d) => d.name);
+    for (const level of STEP3_DEMO_LEVELS) names.push(`★ ${level.name}`);
+    return names;
+  }
+
+  /** 选关下拉中可解锁的条目数（Step 3 挑战关恒定解锁）。 */
+  private selectableLevelCount(): number {
+    return Math.max(this.save.unlockedLevel, BUILTIN_LEVEL_COUNT) + STEP3_DEMO_LEVEL_COUNT;
+  }
+
   private switchLevel(index: number): void {
-    const safe = Math.max(0, Math.min(BUILTIN_LEVEL_COUNT - 1, index));
+    const total = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+    const safe = Math.max(0, Math.min(total - 1, index));
+    // Step 3 演示关是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
+    if (safe >= BUILTIN_LEVEL_COUNT) {
+      this.persistSkillStock();
+      this.levelIndex = safe;
+      this.playingCustom = false;
+      this.customConfig = null;
+      this.trialSkinId = null;
+      this.engine = this.createEngine(getStep3RuntimeConfig(safe - BUILTIN_LEVEL_COUNT));
+      this.renderer.setSkin(this.effectiveSkinId);
+      this.afterLevelReload();
+      return;
+    }
     if (safe + 1 > this.save.unlockedLevel) {
       this.hud.showModal('关卡未解锁', '请先通关前面的关卡，或点击 🛍 商店赚取金币。', [
         { label: '知道了', primary: true, onClick: () => undefined },
       ]);
       this.hud.fillLevelSelect(
-        BUILTIN_LEVELS.map((d) => d.name),
+        this.levelSelectNames(),
         this.levelIndex,
-        this.save.unlockedLevel,
+        this.selectableLevelCount(),
       );
       return;
     }
@@ -732,7 +812,9 @@ class GameApp {
     const level =
       this.playingCustom && this.customConfig
         ? this.customConfig
-        : getBuiltinRuntimeConfig(this.levelIndex);
+        : this.levelIndex >= BUILTIN_LEVEL_COUNT
+          ? getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT)
+          : getBuiltinRuntimeConfig(this.levelIndex);
     this.engine = this.createEngine(level);
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
@@ -774,8 +856,10 @@ class GameApp {
     const firstClear = this.save.bestTimesSec[levelId] === undefined;
     recordBestTime(this.save, levelId, elapsedSec);
 
-    // 解锁下一关（Studio 自定义关不参与解锁）。
-    if (!this.playingCustom) unlockNextLevel(this.save, this.levelIndex);
+    // 解锁下一关（Studio 自定义关 / Step 3 挑战关都不参与内置关卡解锁）。
+    if (!this.playingCustom && this.levelIndex < BUILTIN_LEVEL_COUNT) {
+      unlockNextLevel(this.save, this.levelIndex);
+    }
 
     // 过关结算金币（基础奖励）。
     const remainingRatio = 1 - this.engine.remainingRatio;
@@ -788,9 +872,9 @@ class GameApp {
     this.adapter.writeSaveData(this.save);
     this.hud.setCoins(this.save.coins);
     this.hud.fillLevelSelect(
-      BUILTIN_LEVELS.map((d) => d.name),
+      this.levelSelectNames(),
       this.levelIndex,
-      this.save.unlockedLevel,
+      this.selectableLevelCount(),
     );
 
     this.winElapsedSec = elapsedSec;
@@ -828,6 +912,8 @@ class GameApp {
     // Milestone 5 / Step 2：Fever 能量条
     const fever = this.engine.feverSnapshot;
     this.hud.setFever(fever.energy, fever.maxEnergy, fever.active);
+    // Milestone 7 / Step 3：Boss 血条（无 Boss 关卡时传 null → 隐藏）
+    this.hud.setBoss(this.engine.bossSnapshot);
   }
 }
 

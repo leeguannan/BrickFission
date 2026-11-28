@@ -19,7 +19,7 @@
  *   3. **布局与命中区同源**：直接复用 `CanvasHitTester` 导出的布局常量，
  *      画的和点的永远是同一块区域。
  */
-import type { FeverSnapshot, GamePhase } from '../core/types.js';
+import type { BossSnapshot, FeverSnapshot, GamePhase } from '../core/types.js';
 import {
   HUD_ACTION_ROW_HEIGHT,
   HUD_HORIZONTAL_INSET,
@@ -29,6 +29,12 @@ import {
   MODAL_ACTION_WIDTH,
   MODAL_ACTION_TOP_OFFSET,
   MODAL_PANEL,
+  ROGUE_CARD_GAP,
+  ROGUE_CARD_HEIGHT,
+  ROGUE_CARD_TOP_OFFSET,
+  ROGUE_CARD_WIDTH,
+  ROGUE_PANEL,
+  bossBarRect,
   SHOP_ACTION_HEIGHT,
   SHOP_ACTION_WIDTH,
   SHOP_PANEL,
@@ -76,6 +82,18 @@ export interface CanvasShopModel {
   entries: readonly CanvasShopEntry[];
 }
 
+/** Milestone 7 / Step 3：三选一词条卡片。 */
+export interface CanvasRogueCard {
+  id: string;
+  name: string;
+  description: string;
+}
+
+/** Milestone 7 / Step 3：三选一模型（pending 时展示卡片面板）。 */
+export interface CanvasRogueModel {
+  options: readonly CanvasRogueCard[];
+}
+
 /** Canvas HUD 的完整只读状态。 */
 export interface CanvasHudModel {
   phase: GamePhase;
@@ -88,6 +106,10 @@ export interface CanvasHudModel {
   muted: boolean;
   paused: boolean;
   fever: FeverSnapshot;
+  /** Milestone 7 / Step 3：Boss 快照（null 表示本关没有 Boss）。 */
+  boss: BossSnapshot | null;
+  /** Milestone 7 / Step 3：三选一模型（null 表示当前没有待选词条）。 */
+  rogue: CanvasRogueModel | null;
   multiLaunchCount: number;
   tripleSplitCount: number;
   /** READY_AIM 阶段的提示文案（空串表示不显示）。 */
@@ -142,6 +164,10 @@ export class CanvasHudRenderer {
   private lastFeverActive = false;
   private lastMulti = -1;
   private lastTriple = -1;
+  private lastBossHp = -1;
+  private lastBossShield = -1;
+  private lastBossPhase = -1;
+  private lastBossActive = false;
 
   // —— 文本缓存 ——
   private levelText = '';
@@ -164,9 +190,11 @@ export class CanvasHudRenderer {
     this.syncTextCache(model);
     this.drawTopBar(ctx, model);
     this.drawFeverBar(ctx, model);
+    this.drawBossBar(ctx, model);
     this.drawSkillButtons(ctx, model);
     this.drawAimHint(ctx, model);
-    if (model.shop) this.drawShop(ctx, model.shop);
+    if (model.rogue) this.drawRogueChoice(ctx, model.rogue);
+    else if (model.shop) this.drawShop(ctx, model.shop);
     else if (model.modal) this.drawModal(ctx, model.modal);
   }
 
@@ -212,6 +240,22 @@ export class CanvasHudRenderer {
     }
     this.lastMuted = model.muted;
     this.lastPaused = model.paused;
+    const boss = model.boss;
+    const bossHp = boss && boss.active ? Math.max(0, Math.round(boss.hp)) : 0;
+    const bossShield = boss && boss.active ? Math.max(0, Math.round(boss.shieldHp)) : 0;
+    const bossPhase = boss && boss.active ? boss.phase : 0;
+    const bossActive = !!(boss && boss.active);
+    if (
+      bossHp !== this.lastBossHp ||
+      bossShield !== this.lastBossShield ||
+      bossPhase !== this.lastBossPhase ||
+      bossActive !== this.lastBossActive
+    ) {
+      this.lastBossHp = bossHp;
+      this.lastBossShield = bossShield;
+      this.lastBossPhase = bossPhase;
+      this.lastBossActive = bossActive;
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -323,6 +367,83 @@ export class CanvasHudRenderer {
     ctx.textBaseline = 'middle';
     ctx.font = 'bold 14px sans-serif';
     ctx.fillText(this.feverText, rect.x + rect.width / 2, rect.y + rect.height / 2);
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Boss 血条（Milestone 7 / Step 3）                                 */
+  /* ---------------------------------------------------------------- */
+
+  private drawBossBar(ctx: CanvasRenderingContext2D, model: CanvasHudModel): void {
+    const boss = model.boss;
+    if (!boss || !boss.active || boss.maxHp <= 0) return;
+    const rect = bossBarRect(this.layout);
+    ctx.fillStyle = 'rgba(24, 18, 40, 0.92)';
+    ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+
+    const hpRatio = Math.max(0, Math.min(1, boss.hp / boss.maxHp));
+    ctx.fillStyle = '#ff5f5f';
+    ctx.fillRect(rect.x, rect.y, Math.round(rect.width * hpRatio), rect.height);
+
+    if (boss.shieldMaxHp > 0 && boss.shieldHp > 0) {
+      const shieldRatio = Math.max(0, Math.min(1, boss.shieldHp / boss.shieldMaxHp));
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillRect(rect.x, rect.y, Math.round(rect.width * shieldRatio), Math.round(rect.height / 2));
+    }
+
+    ctx.strokeStyle = COLOR_EDGE;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
+
+    ctx.fillStyle = COLOR_TEXT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 14px sans-serif';
+    const hp = Math.max(0, Math.round(boss.hp));
+    ctx.fillText(
+      `${boss.name} P${Math.max(1, this.lastBossPhase)} ${hp}/${boss.maxHp}`,
+      rect.x + rect.width / 2,
+      rect.y + rect.height / 2,
+    );
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 三选一词条面板（Milestone 7 / Step 3）                            */
+  /* ---------------------------------------------------------------- */
+
+  private drawRogueChoice(ctx: CanvasRenderingContext2D, rogue: CanvasRogueModel): void {
+    this.drawScrim(ctx);
+    ctx.fillStyle = COLOR_PANEL_SOLID;
+    ctx.fillRect(ROGUE_PANEL.x, ROGUE_PANEL.y, ROGUE_PANEL.width, ROGUE_PANEL.height);
+    ctx.strokeStyle = COLOR_GOLD;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(ROGUE_PANEL.x + 1, ROGUE_PANEL.y + 1, ROGUE_PANEL.width - 2, ROGUE_PANEL.height - 2);
+
+    ctx.fillStyle = COLOR_GOLD;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.font = 'bold 32px sans-serif';
+    ctx.fillText('选择一枚词条', 360, ROGUE_PANEL.y + 40);
+
+    const cardX = ROGUE_PANEL.x + Math.round((ROGUE_PANEL.width - ROGUE_CARD_WIDTH) / 2);
+    for (let i = 0; i < rogue.options.length && i < 3; i += 1) {
+      const card = rogue.options[i]!;
+      const y = ROGUE_PANEL.y + ROGUE_CARD_TOP_OFFSET + i * (ROGUE_CARD_HEIGHT + ROGUE_CARD_GAP);
+      ctx.fillStyle = 'rgba(22, 32, 68, 0.95)';
+      ctx.fillRect(cardX, y, ROGUE_CARD_WIDTH, ROGUE_CARD_HEIGHT);
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.5)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cardX + 1, y + 1, ROGUE_CARD_WIDTH - 2, ROGUE_CARD_HEIGHT - 2);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = COLOR_GOLD;
+      ctx.font = 'bold 28px sans-serif';
+      ctx.fillText(card.name, cardX + 20, y + 22);
+
+      ctx.fillStyle = COLOR_TEXT_DIM;
+      ctx.font = '20px sans-serif';
+      ctx.fillText(card.description, cardX + 20, y + 66);
+    }
   }
 
   /* ---------------------------------------------------------------- */

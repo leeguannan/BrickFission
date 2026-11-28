@@ -38,6 +38,8 @@ function makeModel(overrides: Partial<CanvasHudModel> = {}): CanvasHudModel {
     muted: false,
     paused: false,
     fever: makeFever(),
+    boss: null,
+    rogue: null,
     multiLaunchCount: 2,
     tripleSplitCount: 1,
     aimHint: '',
@@ -187,4 +189,95 @@ test('Canvas HUD · 脏值缓存：数值不变时不再重建文本', () => {
   const second = ctx.counters.fillText;
   // 每帧固定绘制的文案数量应保持一致（缓存命中，不产生额外文本调用）
   assert.equal(second - first, first);
+});
+
+/* ------------------------------------------------------------------ */
+/* Milestone 7 / Step 3：Boss 血条 + 三选一卡片                          */
+/* ------------------------------------------------------------------ */
+
+test('Step 3 Canvas HUD · Boss 血条绘制名称 / 阶段 / 血量文本', () => {
+  const { renderer, ctx } = makeRenderer();
+  renderer.draw(
+    ctx as unknown as CanvasRenderingContext2D,
+    makeModel({
+      boss: {
+        name: '像素核心',
+        hp: 6,
+        maxHp: 12,
+        shieldHp: 2,
+        shieldMaxHp: 4,
+        phase: 2,
+        active: true,
+      },
+    }),
+  );
+  const texts = textOf(ctx);
+  assert.ok(texts.some((t) => t.includes('像素核心')));
+  assert.ok(texts.some((t) => t.includes('P2')));
+  assert.ok(texts.some((t) => t.includes('6/12')));
+});
+
+test('Step 3 Canvas HUD · 无 Boss 时不绘制 Boss 血条', () => {
+  const { renderer, ctx } = makeRenderer();
+  renderer.draw(ctx as unknown as CanvasRenderingContext2D, makeModel({ boss: null }));
+  const texts = textOf(ctx);
+  assert.equal(texts.some((t) => t.includes('/12')), false);
+});
+
+test('Step 3 Canvas HUD · 三选一面板绘制标题与三张卡片的名称 / 描述', () => {
+  const { renderer, ctx } = makeRenderer();
+  renderer.draw(
+    ctx as unknown as CanvasRenderingContext2D,
+    makeModel({
+      rogue: {
+        options: [
+          { id: 'PIERCE_PLUS', name: '穿透强化', description: '每次击碎砖块，场上球获得 +1 穿透' },
+          { id: 'BALL_SPEED_UP', name: '疾风弹速', description: '全局球速提升，撞击更密集' },
+          { id: 'PADDLE_WIDE', name: '加宽挡板', description: '挡板变宽，容错更高' },
+        ],
+      },
+    }),
+  );
+  const texts = textOf(ctx);
+  assert.ok(texts.some((t) => t.includes('选择一枚词条')));
+  assert.ok(texts.some((t) => t.includes('穿透强化')));
+  assert.ok(texts.some((t) => t.includes('疾风弹速')));
+  assert.ok(texts.some((t) => t.includes('加宽挡板')));
+});
+
+test('Step 3 Canvas HUD · 三选一面板与 Boss 血条均为零 arc / 零渐变', () => {
+  const { renderer, ctx } = makeRenderer();
+  renderer.draw(
+    ctx as unknown as CanvasRenderingContext2D,
+    makeModel({
+      boss: {
+        name: '像素核心',
+        hp: 6,
+        maxHp: 12,
+        shieldHp: 2,
+        shieldMaxHp: 4,
+        phase: 2,
+        active: true,
+      },
+      rogue: {
+        options: [{ id: 'PIERCE_PLUS', name: '穿透强化', description: '描述' }],
+      },
+    }),
+  );
+  assert.equal(ctx.counters.arc, 0);
+  assert.equal(ctx.counters.createLinearGradient, 0);
+  assert.equal(ctx.counters.createRadialGradient, 0);
+});
+
+test('Step 3 Canvas HUD · 三选一面板优先于弹窗绘制', () => {
+  const { renderer, ctx } = makeRenderer();
+  renderer.draw(
+    ctx as unknown as CanvasRenderingContext2D,
+    makeModel({
+      rogue: { options: [{ id: 'PIERCE_PLUS', name: '穿透强化', description: '描述' }] },
+      modal: { title: '已暂停', body: '正文', actions: [{ id: 'resume', label: '继续游戏', primary: true }] },
+    }),
+  );
+  const texts = textOf(ctx);
+  assert.ok(texts.some((t) => t.includes('选择一枚词条')));
 });

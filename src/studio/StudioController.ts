@@ -24,6 +24,7 @@ import {
   type LevelDefinition,
 } from '../game/levels/LevelSchema.js';
 import { STEP2_DEMO_LEVEL } from '../game/levels/step2DemoLevel.js';
+import { getStep3Level } from '../game/levels/step3Levels.js';
 import { scoreLevel, type ScoreResult } from '../game/levels/DifficultyScorer.js';
 import { rasterizeImageFileToBinary, rasterizeTextToBinary } from './imageRasterize.js';
 import {
@@ -224,6 +225,7 @@ export class StudioController {
     actionRow.appendChild(actionButton('一键试玩', () => this.play()));
     actionRow.appendChild(actionButton('导出 JSON', () => this.exportJson()));
     actionRow.appendChild(actionButton('载入 Step2 演示关', () => this.loadStep2Demo()));
+    actionRow.appendChild(actionButton('载入 Step3 演示关', () => this.loadStep3Demo()));
     controls.appendChild(actionRow);
 
     this.tileCounter = el('div', 'studio-counter');
@@ -405,6 +407,19 @@ export class StudioController {
     this.redraw();
     this.updateCounter();
     this.flashMessage('已载入 Step 2 特殊砖演示关');
+  }
+
+  /** 载入 Step 3 轻肉鸽演示关（三选一词条 + 掉落砖）。 */
+  private loadStep3Demo(): void {
+    const def = getStep3Level(0);
+    // 走运行时配置（cells 路径）以保留 `dropTag`（三选一掉落标记）。
+    const cells = toRuntimeConfig(def).cells ?? [];
+    const next = createStudioStateFromCells(def.cols, def.rows, cells);
+    next.mirror = this.state.mirror;
+    this.state = next;
+    this.redraw();
+    this.updateCounter();
+    this.flashMessage('已载入 Step 3 轻肉鸽演示关');
   }
 
   private exportJson(): void {

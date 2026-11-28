@@ -8,10 +8,12 @@
 import type {
   AimPrediction,
   Ball,
+  BossSnapshot,
   BrickCell,
   FeverSnapshot,
   GamePhase,
   Paddle,
+  RogueSnapshot,
 } from '../core/types.js';
 import type { AnyCanvas } from '../platform/AnyCanvas.js';
 
@@ -56,6 +58,16 @@ export interface GameSnapshot {
    * 缺省视为「无 Fever」，渲染层据此决定是否绘制 Fever 拖尾 / 边框光效。
    */
   fever?: FeverSnapshot;
+  /**
+   * Milestone 7 / Step 3：像素 Boss 状态快照（可选字段，向后兼容）。
+   * 缺省视为「无 Boss」，渲染层据此决定是否绘制 Boss 血条。
+   */
+  boss?: BossSnapshot;
+  /**
+   * Milestone 7 / Step 3：轻肉鸽三选一状态快照（可选字段，向后兼容）。
+   * `pending` 为 true 时渲染层绘制三选一卡片弹窗。
+   */
+  rogue?: RogueSnapshot;
 }
 
 export interface RenderContextData {

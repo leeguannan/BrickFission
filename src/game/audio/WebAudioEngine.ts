@@ -173,6 +173,26 @@ export class WebAudioEngine implements IAudioEngine {
     this.bgm?.setFever(active);
   }
 
+  playRogueOffer(): void {
+    this.sfx?.playRogueOffer();
+  }
+
+  playRoguePick(): void {
+    this.sfx?.playRoguePick();
+  }
+
+  playBossHit(): void {
+    this.sfx?.playBossHit();
+  }
+
+  playBossPhase(): void {
+    this.sfx?.playBossPhase();
+  }
+
+  playBossDefeated(): void {
+    this.sfx?.playBossDefeated();
+  }
+
   update(_dt: number): void {
     this.bgm?.update();
   }

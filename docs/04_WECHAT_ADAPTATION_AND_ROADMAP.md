@@ -88,7 +88,7 @@ V1 虽以轻量耐玩为主，但必须跑通以下核心循环（Web 版即可�
 | :--- | :--- | :--- |
 | **Step 1（当前 V1）** | 极致力学手感 + 双技能 + 音阶解压 + 自动化关卡工具 | 确定性 `GameEngine`、`IRenderer`、`LevelDefinition`、程序化音频 |
 | **Step 2（微策略爆破）**<br>✅ **已于 Milestone 5 交付** | 1. 炸弹/棱镜/引力微砖块<br>2. 挡板边缘“精准接球”积攒 Fever 激光球<br>3. 残局无人机自动扫尾 | `BrickRole` 的 `BOMB / PRISM / CORE` 已落地（BOMB 3×3 冲击波 + 连环引爆且不炸钢墙、PRISM 折射分裂、CORE 技能充能 + 有限穿透）；`PADDLE_HIT.offsetRatio` 已驱动精准接球与 Fever 暴走（**取 2× 伤害倍率分支，不做全场穿透**，理由见 `docs/00` §7.2）；`ENDGAME_ASSIST` 残局软追踪框架保持不变 |
-| **Step 3（轻肉鸽 + 动态关）** | 1. 局内“三选一”物理词条（火花/电弧/穿透/变大）<br>2. 动态旋转齿轮阵与像素 Boss | `Ball` 已预留 `pierceCount`；`GameEngine` 事件总线可随时监听进度百分比触发 `PAUSED -> PICK_BUFF`；`LevelMechanicsConfig` 已预留旋转与 Boss 字段 |
+| **Step 3（轻肉鸽 + 动态关）** ✅ 已于 Milestone 7 交付 | 1. 局内“三选一”物理词条（火花/电弧/穿透/变大）<br>2. 动态旋转齿轮阵与像素 Boss | 已落地：`src/game/core/RogueSystem.ts`（6 种纯物理词条）+ `ROGUE_CHOICE` 阶段 + `GameEngine.chooseRogueBuff()`；`BrickGrid.rotateRegion()` 90° 置换实现旋转靶心；Boss 护盾 / 3 阶段 / 血条快照见 §9 |
 | **Step 4（UGC 社交裂变）** | 1. **玩家拍照/输入文字 1 秒自制关卡**<br>2. **微信好友挑战卡片与同图竞速榜** | `LevelGenerators.fromImageOrText` 纯 TS 编写，**可直接运行在微信小游戏前端**；`PlayerSaveData.bestTimesSec` 与 `shareAppMessage(query)` 已为“战绩卡片带关卡种子分享”铺平道路 |
 
 ---
@@ -163,8 +163,8 @@ V1 虽以轻量耐玩为主，但必须跑通以下核心循环（Web 版即可�
 | Step 2 | `PADDLE_HIT` 携带 `offsetRatio` | `src/game/core/types.ts` + `PhysicsEngine.collidePaddle()` + `GameEngine.onPaddleHit()` | ✅ **已落地（M5）**：驱动精准接球与 Fever 暴走（音频边缘音同时复用） |
 | Step 2 | `ENDGAME_ASSIST` 残局软追踪 | `GameEngine.updateEndgameAssist()` / `applySoftHoming()` | ✅ 保留（行为未变） |
 | Step 3 | `Ball.pierceCount` | `src/game/core/types.ts` | ✅ 保留 |
-| Step 3 | 事件总线可触发 `PAUSED -> PICK_BUFF` | `GameEngine.pause()/resume()` + `drainEvents()` + `LevelRuntimeConfig` | ✅ 保留（`PICK_BUFF` 阶段由后续版本新增，钩子不改内核即可接入） |
-| Step 3 | `LevelMechanicsConfig` 旋转 / Boss 字段 | `src/game/levels/LevelSchema.ts`（`rotationSpeedDegPerSec` / `bossMode` / `roguePoolId`） | ✅ 保留 |
+| Step 3 | 事件总线可触发 `PAUSED -> PICK_BUFF` | `GameEngine.pause()/resume()` + `drainEvents()` + `LevelRuntimeConfig` | ✅ 已落地（新增独立 `ROGUE_CHOICE` 阶段，不复用 `PAUSED`，避免与用户暂停语义混淆） |
+| Step 3 | `LevelMechanicsConfig` 旋转 / Boss 字段 | `src/game/levels/LevelSchema.ts`（`rotationSpeedDegPerSec` / `bossMode` / `roguePoolId`） | ✅ 已落地（`toRuntimeConfig()` 已映射到 `LevelRuntimeConfig.mechanics`，内核侧新增 `LevelMechanicsRuntime` 同构契约） |
 | Step 4 | 纯 TS 关卡生成（可直接跑微信） | `src/game/levels/LevelGenerators.ts` + `src/studio/imageRasterize.ts` | ✅ 保留（`src/game/levels` 实测零 DOM 依赖） |
 | Step 4 | `bestTimesSec` + `shareAppMessage(query)` | `PlayerSaveData.bestTimesSec` + `Progression.recordBestTime()` + `WechatAdapter.shareAppMessage()` | ✅ 保留 |
 
@@ -288,3 +288,42 @@ dist-wechat/
 
 1. `npm run build:wechat` —— 打包并执行脚本内置守门（体积 < 500KB、禁用串）；
 2. 「微信产物纯净度复核」—— 独立 grep 复核 `dist-wechat/game.js` 体积与 `document.` / `HTMLCanvasElement` / `localStorage` / `eval(` / `new Function(` / `window.`；同时上传 `dist-wechat/` 为 Artifact。
+
+---
+
+## 9. Milestone 7 / Step 3（轻肉鸽三选一 + 像素 Boss + 动态阵型）落地记录（2026-11-28）
+
+### 9.1 微信端新增能力
+
+| 能力 | 落地位置 | 说明 |
+| :--- | :--- | :--- |
+| 三选一词条 | `src/wechat/main.ts` + `src/game/core/RogueSystem.ts` | 引擎派发 `ROGUE_CHOICE_OFFERED` → 微信端 `openRogueChoice()` 铺 3 张卡片并 `setOverlay(buildRogueRegions(...))`；点击卡片走 `pickRogueBuff(index)` → `engine.chooseRogueBuff(id)` |
+| 三选一命中区 | `src/game/platform/CanvasHitTester.ts` | 新增 `rogue.card.0/1/2` 三张卡片矩形（面板 `ROGUE_PANEL` 居中，卡片 560×132，间距 16）；已覆盖「互不重叠 / 不落胶囊区 / 不落底部 Banner 禁区」单测 |
+| Boss 血条 | `src/game/render/CanvasHudRenderer.ts` | 本体红条 + 护盾青条 + `名称 P<phase> hp/max` 文本；矩形位置由 `bossBarRect(layout)` 统一计算（位于 Fever 条之下） |
+| Boss / 词条状态 | `src/game/core/GameEngine.ts` | `bossSnapshot`（血量 / 护盾 / 阶段 / active）与 `rogueSnapshot`（enabled / pending / options / buffs）均为**只读快照**，微信端与 Web 端共用同一份数据 |
+| Step 3 演示关 | `src/game/levels/step3Levels.ts` | 3 个可选挑战关（轻肉鸽试炼 / 像素核心 / 旋转靶心），挂在内置 20 关之后，不做解锁校验、不影响内置关卡进度 |
+
+### 9.2 与 §2 合规红线的对照
+
+| 红线 | 本轮是否受影响 | 说明 |
+| :--- | :--- | :--- |
+| 主包 < 4MB、目标 < 500KB | ✅ 仍满足 | `dist-wechat/game.js` 实测 **163.44KB**（CP1 时 141.29KB，本轮新增词条 / Boss / 演示关代码），落在 150~300KB 目标区间内 |
+| 右上角胶囊避让 | ✅ 沿用 | 三选一面板与 Boss 血条都在屏幕中部 / 顶部安全区下方，不进入胶囊矩形 |
+| 底部 Banner 禁区 | ✅ 沿用 | 卡片面板固定在 `ROGUE_PANEL`（y=320），Banner 可见时 HUD 按钮上移逻辑不变 |
+| 禁 eval / new Function | ✅ 仍满足 | 打包守门 6 条禁用串全部未命中 |
+| 切后台自动 PAUSED + 音频挂起 | ✅ 沿用 | `wx.onHide` / `wx.onAudioInterruptionBegin` 处理未改动；三选一阶段属 `ROGUE_CHOICE`（非 `PLAYING`），切后台逻辑天然不与词条选择冲突 |
+| 目录纯洁度 | ✅ 仍满足 | `src/game/core/` 禁用词命中 0；新增的 `RogueSystem.ts` 为纯 TS |
+
+### 9.3 已知限制（如实说明）
+
+1. **三选一在微信端只能点卡片，不能滑动**：卡片命中区是 3 个固定矩形，触摸走 `onTouchStart` 命中即消费，不做滑动切换。
+2. **Boss 血条为静态快照**：阶段与护盾数值随事件更新，但**没有做护盾破碎动画**（Web 端同样如此），避免引入额外粒子状态。
+3. **旋转靶心的视觉**：旋转是格子级 90° 置换，观感上是「整块砖阵转 90°」而非连续旋转；连续插值需要逐帧重排砖块，收益不抵成本。
+4. **未做真机验证**：本轮验证为「Node 伪宿主 + Playwright E2E + 打包产物纯净度」层面，真实机型上的触控手感与帧率仍需开发者工具 / 真机复核。
+
+### 9.4 测试证据
+
+- 新增单测 **40 例**（core 19 + levels 7 + platform 6 + render 5 + wechat 3），总计 **326 例全绿**。
+- E2E **7 条全绿**（新增第 7 条覆盖「选关 → 三选一面板 → 选词条生效 → Boss 血条可见」）。
+- `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线逐帧一致（Step 3 演示关不进 `BUILTIN_LEVELS`）。
+- `npm run build:wechat` 守门全过：`dist-wechat/game.js` **163.44KB**，禁用串全部未命中。

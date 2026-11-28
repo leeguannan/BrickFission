@@ -70,6 +70,30 @@ export interface E2ETestState {
     active: boolean;
     remainingSec: number;
   };
+  /**
+   * Milestone 7 / Step 3：轻肉鸽三选一状态（只读）。
+   *
+   * `enabled` 表示本关是否开启词条池；`pending` 表示当前正在等待玩家选择；
+   * `options` 是本次提供的候选词条 id。
+   */
+  rogue: {
+    enabled: boolean;
+    pending: boolean;
+    options: string[];
+    buffs: Array<{ id: string; stacks: number }>;
+  };
+  /**
+   * Milestone 7 / Step 3：像素 Boss 状态（只读，无 Boss 时为 null）。
+   */
+  boss: {
+    name: string;
+    hp: number;
+    maxHp: number;
+    shieldHp: number;
+    shieldMaxHp: number;
+    phase: number;
+    active: boolean;
+  } | null;
 }
 
 /** 探针 API。 */
@@ -80,6 +104,14 @@ export interface E2ETestApi {
   forceLost(): void;
   /** 制造残局：只保留一块可破坏砖（其余全部打碎）。 */
   leaveOneBrick(): void;
+  /**
+   * Milestone 7 / Step 3：确定性地打开「三选一」面板。
+   *
+   * 击碎关卡里第一块带 `buff_3choose1` 掉落标签的砖，引擎会在下一次
+   * `update()` 时抛出 `ROGUE_CHOICE_OFFERED` 并进入 `ROGUE_CHOICE` 阶段。
+   * 只改运行时内存态，不写存档、不改金币。
+   */
+  triggerRogueChoice(): void;
 }
 
 /** 探针宿主：由 `GameApp` 实现（全部为取值函数，随引擎重建保持实时）。 */
@@ -123,6 +155,8 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
       const inventory = engine.skillInventory;
       const counters = host.getDebugCounters();
       const fever = engine.feverSnapshot;
+      const rogue = engine.rogueSnapshot;
+      const boss = engine.bossSnapshot;
       const balls: Array<{ x: number; y: number; vx: number; vy: number }> = [];
       for (const ball of host.getBalls()) {
         if (!ball.active) continue;
@@ -158,6 +192,24 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
           active: fever.active,
           remainingSec: fever.remainingSec,
         },
+        rogue: {
+          enabled: rogue.enabled,
+          pending: rogue.pending,
+          options: [...rogue.options],
+          buffs: rogue.buffs.map((b) => ({ id: b.id, stacks: b.stacks })),
+        },
+        boss:
+          boss && boss.maxHp > 0
+            ? {
+                name: boss.name,
+                hp: boss.hp,
+                maxHp: boss.maxHp,
+                shieldHp: boss.shieldHp,
+                shieldMaxHp: boss.shieldMaxHp,
+                phase: boss.phase,
+                active: boss.active,
+              }
+            : null,
       };
     },
 
@@ -192,6 +244,20 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
         const cell = grid.at(survivor.col, survivor.row);
         if (cell && cell.hp > 1) grid.damage(survivor.col, survivor.row, cell.hp - 1);
         aimTarget = { x: survivor.x, y: survivor.y };
+      }
+    },
+
+    triggerRogueChoice(): void {
+      const engine = host.getEngine();
+      const grid = engine.grid;
+      for (let row = 0; row < grid.rows; row += 1) {
+        for (let col = 0; col < grid.cols; col += 1) {
+          const cell = grid.at(col, row);
+          if (!cell || cell.dropTag !== 'buff_3choose1') continue;
+          grid.damage(col, row, cell.hp);
+          engine.onBrickDestroyed(col, row);
+          return;
+        }
       }
     },
   };

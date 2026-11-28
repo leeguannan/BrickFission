@@ -40,6 +40,15 @@
           <span id="fever-label" class="fever-label">FEVER</span>
         </div>
 
+        <!-- Milestone 7 / Step 3：像素 Boss 血条（本体血量 + 护盾） -->
+        <div id="boss-bar" class="ui-layer boss-bar" aria-label="Boss 血条">
+          <span id="boss-label" class="boss-label">像素核心</span>
+          <div class="boss-track">
+            <div id="boss-shield-fill" class="boss-shield-fill"></div>
+            <div id="boss-fill" class="boss-fill"></div>
+          </div>
+        </div>
+
         <!-- 左侧技能列 -->
         <div id="skill-column" class="ui-layer">          <button id="btn-skill-blue" class="skill-btn blue" type="button" aria-label="蓝标连发">
             <span class="skill-glyph dots-h">●●●</span>
@@ -55,6 +64,14 @@
         <div id="bottom-bar" class="ui-layer">
           <select id="level-select" aria-label="选择测试关"></select>
           <select id="skin-select" aria-label="挡板皮肤"></select>
+        </div>
+
+        <!-- Milestone 7 / Step 3：三选一词条面板（模态，暂停战斗） -->
+        <div id="rogue-panel" class="rogue-panel hidden" aria-label="三选一词条">
+          <div class="rogue-card-box">
+            <h2 class="rogue-title">选择一枚词条</h2>
+            <div id="rogue-cards" class="rogue-cards"></div>
+          </div>
         </div>
 
         <!-- 通用弹窗（结算 / 模拟激励广告） -->

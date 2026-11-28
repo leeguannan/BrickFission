@@ -15,7 +15,18 @@ export const BRICK_HIT_COOLDOWN_MS = 45;
 export const WALL_HIT_COOLDOWN_MS = 70;
 
 /** 冷却分组（同组共享最小间隔）。 */
-export type SoundKind = 'brick' | 'wall' | 'paddle' | 'skill' | 'stinger' | 'bomb' | 'prism' | 'core' | 'fever';
+export type SoundKind =
+  | 'brick'
+  | 'wall'
+  | 'paddle'
+  | 'skill'
+  | 'stinger'
+  | 'bomb'
+  | 'prism'
+  | 'core'
+  | 'fever'
+  | 'rogue'
+  | 'boss';
 
 const COOLDOWN_MS: Readonly<Record<SoundKind, number>> = {
   brick: BRICK_HIT_COOLDOWN_MS,
@@ -28,6 +39,9 @@ const COOLDOWN_MS: Readonly<Record<SoundKind, number>> = {
   prism: 60,
   core: 80,
   fever: 150,
+  // Milestone 7 / Step 3：词条与 Boss 独立冷却组
+  rogue: 120,
+  boss: 90,
 };
 
 const NORMAL_LOWPASS_HZ = 20000;
@@ -53,6 +67,8 @@ export class AudioLimiter {
     prism: -Infinity,
     core: -Infinity,
     fever: -Infinity,
+    rogue: -Infinity,
+    boss: -Infinity,
   };
   private muted = false;
   private paused = false;

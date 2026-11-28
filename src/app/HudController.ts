@@ -35,6 +35,13 @@ export interface SkinShopEntry {
   canTrial: boolean;
 }
 
+/** Milestone 7 / Step 3：三选一词条卡片（Web HUD 与 Canvas HUD 共用同一份语义）。 */
+export interface RogueCard {
+  id: string;
+  name: string;
+  description: string;
+}
+
 export interface SkinShopActions {
   onUnlock(skinId: string): void;
   onTrial(skinId: string): void;
@@ -74,6 +81,17 @@ export class HudController {
   private lastFeverPercent = -1;
   private lastFeverActive: boolean | null = null;
   private lastFeverLabel = '';
+  /* Milestone 7 / Step 3：Boss 血条与三选一卡片面板 */
+  private readonly bossBar: HTMLElement;
+  private readonly bossFill: HTMLElement;
+  private readonly bossShieldFill: HTMLElement;
+  private readonly bossLabel: HTMLElement;
+  private lastBossHp = -1;
+  private lastBossShield = -1;
+  private lastBossLabel = '';
+  private lastBossVisible: boolean | null = null;
+  private readonly roguePanel: HTMLElement;
+  private readonly rogueCards: HTMLElement;
 
   constructor(callbacks: HudCallbacks) {
     const $ = <T extends HTMLElement>(id: string): T => {
@@ -103,6 +121,12 @@ export class HudController {
     this.feverBar = $('fever-bar');
     this.feverFill = $('fever-fill');
     this.feverLabel = $('fever-label');
+    this.bossBar = $('boss-bar');
+    this.bossFill = $('boss-fill');
+    this.bossShieldFill = $('boss-shield-fill');
+    this.bossLabel = $('boss-label');
+    this.roguePanel = $('rogue-panel');
+    this.rogueCards = $('rogue-cards');
 
     this.btnSpeed.addEventListener('click', callbacks.onSpeedCycle);
     this.btnRestart.addEventListener('click', callbacks.onRestart);
@@ -225,6 +249,90 @@ export class HudController {
       this.lastFeverLabel = label;
       this.feverLabel.textContent = label;
     }
+  }
+
+  /**
+   * Milestone 7 / Step 3：像素 Boss 血条同步。
+   *
+   * @param snapshot Boss 快照；传 null 表示本关没有 Boss（隐藏血条）。
+   */
+  setBoss(snapshot: {
+    name: string;
+    hp: number;
+    maxHp: number;
+    shieldHp: number;
+    shieldMaxHp: number;
+    phase: number;
+    active: boolean;
+  } | null): void {
+    if (!snapshot || !snapshot.active || snapshot.maxHp <= 0) {
+      if (this.lastBossVisible !== false) {
+        this.lastBossVisible = false;
+        this.bossBar.classList.remove('visible');
+      }
+      return;
+    }
+    if (this.lastBossVisible !== true) {
+      this.lastBossVisible = true;
+      this.bossBar.classList.add('visible');
+    }
+    const hp = Math.max(0, Math.round(snapshot.hp));
+    if (hp !== this.lastBossHp) {
+      this.lastBossHp = hp;
+      const ratio = snapshot.maxHp > 0 ? Math.max(0, Math.min(1, hp / snapshot.maxHp)) : 0;
+      this.bossFill.style.width = `${Math.round(ratio * 100)}%`;
+    }
+    const shield = Math.max(0, Math.round(snapshot.shieldHp));
+    if (shield !== this.lastBossShield) {
+      this.lastBossShield = shield;
+      const ratio = snapshot.shieldMaxHp > 0 ? Math.max(0, Math.min(1, shield / snapshot.shieldMaxHp)) : 0;
+      this.bossShieldFill.style.width = `${Math.round(ratio * 100)}%`;
+    }
+    const label = `${snapshot.name} · 阶段 ${snapshot.phase} · ${hp}/${snapshot.maxHp}`;
+    if (label !== this.lastBossLabel) {
+      this.lastBossLabel = label;
+      this.bossLabel.textContent = label;
+    }
+  }
+
+  /**
+   * Milestone 7 / Step 3：显示「三选一」词条卡片面板。
+   *
+   * 面板是模态的（覆盖战场），玩家点击一张卡片后立即回调 `onPick`，
+   * 引擎恢复战斗。
+   */
+  showRogueChoice(cards: readonly RogueCard[], onPick: (id: string) => void): void {
+    this.rogueCards.replaceChildren();
+    for (const card of cards) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rogue-card';
+      btn.dataset.buffId = card.id;
+      const name = document.createElement('span');
+      name.className = 'rogue-card-name';
+      name.textContent = card.name;
+      const desc = document.createElement('span');
+      desc.className = 'rogue-card-desc';
+      desc.textContent = card.description;
+      btn.appendChild(name);
+      btn.appendChild(desc);
+      btn.addEventListener('click', () => {
+        this.hideRogueChoice();
+        onPick(card.id);
+      });
+      this.rogueCards.appendChild(btn);
+    }
+    this.roguePanel.classList.remove('hidden');
+  }
+
+  /** 隐藏三选一面板。 */
+  hideRogueChoice(): void {
+    this.roguePanel.classList.add('hidden');
+  }
+
+  /** 三选一面板是否可见。 */
+  get isRogueChoiceVisible(): boolean {
+    return !this.roguePanel.classList.contains('hidden');
   }
 
   /** 显示结算/提示弹窗。 */
