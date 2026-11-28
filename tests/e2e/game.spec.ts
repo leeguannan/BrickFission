@@ -14,6 +14,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import type { E2ETestState } from '../../src/app/e2eProbe.js';
+import { decodeChallengeCode, encodeBuiltinChallengeCode } from '../../src/game/levels/challengeCode.js';
 
 const LOGICAL_WIDTH = 720;
 const LOGICAL_HEIGHT = 1280;
@@ -56,7 +57,10 @@ async function release(page: Page): Promise<void> {
 }
 
 /** 打开页面并等待首帧渲染完成。 */
-async function boot(page: Page, options: { seedSave?: unknown } = {}): Promise<string[]> {
+async function boot(
+  page: Page,
+  options: { seedSave?: unknown; query?: string } = {},
+): Promise<string[]> {
   const errors: string[] = [];
   page.on('console', (msg) => {
     if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
@@ -74,7 +78,7 @@ async function boot(page: Page, options: { seedSave?: unknown } = {}): Promise<s
     }, payload);
   }
 
-  await page.goto('/?e2e=1');
+  await page.goto(options.query ?? '/?e2e=1');
   await page.waitForFunction(() => Boolean(window.__BF_TEST__));
   // 等首帧砖层绘制完成
   await page.waitForFunction(() => (window.__BF_TEST__?.state().debugCounters.frameCount ?? 0) > 2);
@@ -401,6 +405,53 @@ test.describe('碎砖大裂变 · 端到端', () => {
     await page.getByRole('button', { name: '载入 Step2 演示关' }).click();
     await page.waitForTimeout(200);
     await expect(page.locator('.studio-counter')).toContainText('可破坏砖');
+
+    expect(errors).toEqual([]);
+  });
+
+  test('8. 挑战链路：?challenge= 直接进入好友挑战局 → 结算可分享战绩', async ({ page }) => {
+    const code = encodeBuiltinChallengeCode(0, 42.5);
+    expect(code).toBeTruthy();
+
+    const errors = await boot(page, { query: `/?e2e=1&challenge=${code}` });
+
+    // 8.1 挑战局状态可读：参考用时、生效关卡 ID、可转发分享码
+    let state = await readState(page);
+    expect(state.challenge.active).toBe(true);
+    expect(state.challenge.referenceTimeSec).toBe(42.5);
+    expect(state.challenge.levelId).toMatch(/^challenge-/);
+    expect(state.challenge.shareCode).toBeTruthy();
+
+    // 8.2 弹出「好友挑战」提示；关闭后可以正常开局
+    await expect(page.locator('#modal-mask')).toBeVisible();
+    await expect(page.locator('#modal-title')).toHaveText(/好友挑战/);
+    await page.getByRole('button', { name: '开始挑战' }).click();
+    await expect(page.locator('#modal-mask')).toBeHidden();
+
+    // 8.3 只留一块砖 → 瞄准打通 → 结算窗标题为「挑战成功！」
+    await page.evaluate(() => window.__BF_TEST__?.leaveOneBrick());
+    const leftover = await readState(page);
+    expect(leftover.remainingBreakable).toBe(1);
+    const target = leftover.aimTarget!;
+    await pressAt(page, target.x, target.y);
+    await dragTo(page, target.x, target.y);
+    await release(page);
+    await page.waitForFunction(() => window.__BF_TEST__?.state().phase === 'WON', undefined, {
+      timeout: 60_000,
+    });
+    await expect(page.locator('#modal-title')).toHaveText(/挑战成功/);
+
+    // 8.4 「分享战绩」→ 展示可复制的挑战码与挑战链接
+    await page.getByRole('button', { name: '分享战绩' }).click();
+    await expect(page.locator('#modal-title')).toHaveText(/战绩已生成/);
+    await expect(page.locator('#modal-body')).toContainText('challenge=');
+
+    // 8.5 分享码可以被再次解析（生成的新码与原码指向同一关）
+    state = await readState(page);
+    expect(state.challenge.shareCode).toBeTruthy();
+    const reopened = decodeChallengeCode(state.challenge.shareCode!);
+    expect(reopened?.kind).toBe('BUILTIN');
+    expect(reopened?.levelIndex).toBe(0);
 
     expect(errors).toEqual([]);
   });

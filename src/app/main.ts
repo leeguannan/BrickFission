@@ -55,6 +55,17 @@ import {
   STEP3_DEMO_LEVELS,
   getStep3RuntimeConfig,
 } from '../game/levels/step3Levels.js';
+import {
+  buildChallengeLink,
+  buildShareCode,
+  evaluateChallenge,
+  openChallenge,
+} from '../game/levels/challengeSession.js';
+import { extractChallengeCode } from '../game/levels/challengeCode.js';
+import type {
+  ChallengeOutcome,
+  ChallengeSession,
+} from '../game/levels/challengeSession.js';
 import { StudioController } from '../studio/StudioController.js';
 import '../studio/studio.css';
 import { HudController } from './HudController.js';
@@ -97,6 +108,10 @@ class GameApp {
   private extraStock = { multi: 0, triple: 0 };
   /** 当前试玩的 Studio 自定义关卡运行时配置（重开时复用）。 */
   private customConfig: LevelRuntimeConfig | null = null;
+  /** Milestone 8 / Step 4：当前挑战会话（由分享码还原的好友挑战局）。 */
+  private challengeSession: ChallengeSession | null = null;
+  /** 本次结算的挑战结论（挑战局才有）。 */
+  private challengeOutcome: ChallengeOutcome | null = null;
   /** 最近一次通关用时（翻倍后重显结算窗时复用）。 */
   private winElapsedSec = 0;
   private readonly studio: StudioController;
@@ -162,6 +177,9 @@ class GameApp {
     this.hud.setCoins(this.save.coins);
     this.audio.setMuted(this.muted);
 
+    // Milestone 8 / Step 4：启动参数 `?challenge=<分享码>` → 直接进入好友挑战局。
+    this.applyLaunchChallenge();
+
     // 存档迁移落盘：旧存档经 `normalizeSaveData` 升级后立即写回，避免重复迁移。
     this.adapter.writeSaveData(this.save);
 
@@ -206,6 +224,12 @@ class GameApp {
         };
       },
       getBalls: () => this.engine.physics.balls,
+      getChallengeInfo: () => ({
+        active: this.challengeSession !== null,
+        referenceTimeSec: this.challengeSession?.referenceTimeSec ?? null,
+        levelId: this.challengeSession?.levelId ?? null,
+        shareCode: this.currentShareCode(this.winElapsedSec || null),
+      }),
     });
   }
 
@@ -594,10 +618,19 @@ class GameApp {
     const hasNext =
       !this.playingCustom &&
       this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
-    const body = doubled
+    const baseBody = doubled
       ? `基础奖励 ${baseCoins} 金币已翻倍，额外到账 ${baseCoins} 金币（当前 ${this.save.coins} 金币）`
       : `用时 ${elapsedSec.toFixed(1)} 秒 · 获得 ${baseCoins} 金币 · 剩余灰墙不计入目标`;
+    const outcome = this.challengeOutcome;
     const actions: ModalAction[] = [];
+    if (outcome) {
+      // 挑战局：首要动作是「分享战绩」，把这次成绩变成新的挑战码。
+      actions.push({
+        label: '分享战绩',
+        primary: true,
+        onClick: () => this.shareChallengeResult(elapsedSec),
+      });
+    }
     if (!doubled) {
       actions.push({ label: '金币翻倍（观看激励）', onClick: () => void this.watchDoubleCoins(baseCoins) });
     }
@@ -609,7 +642,9 @@ class GameApp {
         onClick: () => this.switchLevel(this.levelIndex + 1),
       });
     }
-    this.hud.showModal('通关！', body, actions);
+    const title = outcome ? outcome.title : '通关！';
+    const body = outcome ? `${outcome.body}\n${baseBody}` : baseBody;
+    this.hud.showModal(title, body, actions);
   }
 
   /** 皮肤商店（商业化循环 ③）。 */
@@ -761,6 +796,8 @@ class GameApp {
       this.levelIndex = safe;
       this.playingCustom = false;
       this.customConfig = null;
+      this.challengeSession = null;
+      this.challengeOutcome = null;
       this.trialSkinId = null;
       this.engine = this.createEngine(getStep3RuntimeConfig(safe - BUILTIN_LEVEL_COUNT));
       this.renderer.setSkin(this.effectiveSkinId);
@@ -782,6 +819,8 @@ class GameApp {
     this.levelIndex = safe;
     this.playingCustom = false;
     this.customConfig = null;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
     this.trialSkinId = null;
     this.engine = this.createEngine(getBuiltinRuntimeConfig(safe));
     this.renderer.setSkin(this.effectiveSkinId);
@@ -793,10 +832,94 @@ class GameApp {
     this.persistSkillStock();
     this.playingCustom = true;
     this.customConfig = config;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
     this.trialSkinId = null;
     this.engine = this.createEngine(config);
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Milestone 8 / Step 4：UGC 分享竞速闭环                            */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 解析启动参数里的挑战码并进入挑战局。
+   *
+   * 支持 `?challenge=<code>` 与 `?c=<code>`；分享码非法时静默忽略，
+   * 仍然正常进入第 1 关（不能让一条坏链接把游戏卡死）。
+   */
+  private applyLaunchChallenge(): void {
+    const code = extractChallengeCode(window.location.search);
+    if (!code) return;
+    const session = openChallenge(code);
+    if (!session) return;
+    this.loadChallengeSession(session);
+    this.hud.showModal(
+      '好友挑战',
+      `收到一份挑战：用时 ${session.referenceTimeSec !== null ? session.referenceTimeSec.toFixed(1) : '未知'} 秒。\n破掉它！`,
+      [{ label: '开始挑战', primary: true, onClick: () => undefined }],
+    );
+  }
+
+  /** 载入挑战会话（关卡配置已由 `openChallenge` 还原）。 */
+  private loadChallengeSession(session: ChallengeSession): void {
+    this.persistSkillStock();
+    this.playingCustom = true;
+    this.customConfig = session.config;
+    this.challengeSession = session;
+    this.challengeOutcome = null;
+    this.trialSkinId = null;
+    this.engine = this.createEngine(session.config);
+    this.renderer.setSkin(this.effectiveSkinId);
+    this.afterLevelReload();
+  }
+
+  /** 当前关卡的可转发分享码（带我的用时；无成绩时为 null）。 */
+  private currentShareCode(elapsedSec: number | null): string | null {
+    const config = this.customConfig;
+    if (!config) return null;
+    const builtinIndex =
+      this.challengeSession?.builtinLevelIndex ??
+      (!this.playingCustom && this.levelIndex < BUILTIN_LEVEL_COUNT ? this.levelIndex : null);
+    return buildShareCode(config, builtinIndex, elapsedSec);
+  }
+
+  /** 当前关卡的显示名（挑战局优先）。 */
+  private currentLevelLabel(): string {
+    if (this.challengeSession) return '好友挑战关';
+    if (this.playingCustom) return this.customConfig?.name ?? '自定义关卡';
+    if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
+      return STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? '挑战关卡';
+    }
+    return BUILTIN_LEVELS[this.levelIndex]?.name ?? `第 ${this.levelIndex + 1} 关`;
+  }
+
+  /**
+   * 分享战绩：生成带我用时的分享码，走平台分享通道，并展示可手动复制的链接。
+   *
+   * Web 端 `WebAdapter.shareAppMessage` 会在 `navigator.share` 不可用时
+   * **非阻塞**地把挑战链接写入剪贴板；这里再展示一次链接，保证任何环境下
+   * 玩家都能复制到。
+   */
+  private shareChallengeResult(elapsedSec: number): void {
+    const code = this.currentShareCode(elapsedSec);
+    if (!code) {
+      this.hud.showModal('无法生成分享码', '本关缺少可分享的关卡数据。', [
+        { label: '知道了', primary: true, onClick: () => undefined },
+      ]);
+      return;
+    }
+    const label = this.currentLevelLabel();
+    const title = `《碎砖大裂变》我在「${label}」用时 ${elapsedSec.toFixed(1)} 秒，来挑战我的纪录！`;
+    this.adapter.shareAppMessage({ title, query: `challenge=${code}` });
+    const link = buildChallengeLink(`${location.origin}${location.pathname}`, code);
+    this.hud.showModal(
+      '战绩已生成',
+      `挑战码：${code}\n挑战链接：${link}\n（已尝试复制到剪贴板，也可手动复制上面的链接）`,
+      [{ label: '好', primary: true, onClick: () => undefined }],
+    );
   }
 
   private bindStudioButton(): void {
@@ -851,6 +974,14 @@ class GameApp {
     if (this.resultShown) return;
     this.resultShown = true;
     const levelId = this.engine.levelId;
+
+    // Milestone 8 / Step 4：挑战局先算结论（要在写最佳成绩**之前**取旧值），
+    // 否则「刷新纪录」永远判不出来。
+    const challenge = this.challengeSession;
+    const previousBest = challenge ? this.save.bestTimesSec[challenge.levelId] : undefined;
+    this.challengeOutcome = challenge
+      ? evaluateChallenge(challenge, elapsedSec, previousBest)
+      : null;
 
     // 最佳秒数（WebAdapter.submitRankScore 已写盘，这里同步到内存存档用于首通判定）。
     const firstClear = this.save.bestTimesSec[levelId] === undefined;

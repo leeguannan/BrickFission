@@ -28,6 +28,7 @@ import {
   WechatGameApp,
   type WechatTouchEvent,
 } from '../main.js';
+import { encodeBuiltinChallengeCode } from '../../game/levels/challengeCode.js';
 import type { WechatApi } from '../../game/platform/WechatAdapter.stub.js';
 import type { WechatTouchApi } from '../main.js';
 
@@ -194,12 +195,14 @@ interface FakeWx {
   canvases: MockCanvas[];
   storage: Map<string, unknown>;
   vibrateCount: number;
+  /** 收到的分享消息（Milestone 8 / Step 4 挑战战绩分享）。 */
+  shared: Array<{ title: string; query?: string }>;
   /** 触发一次「完整观看」的激励视频。 */
   completeRewardedAd(isEnded: boolean): void;
   /** 模拟切后台。 */
   emitHide(): void;
-  /** 模拟回前台。 */
-  emitShow(): void;
+  /** 模拟回前台（可携带启动参数 query）。 */
+  emitShow(query?: string): void;
   /** 模拟音频被打断（来电 / 其他 App 抢占）。 */
   emitAudioInterruption(): void;
   /** 派发触摸事件。 */
@@ -220,6 +223,11 @@ interface FakeWxOptions {
    * `null` → 宿主**不提供**该 API（老基础库 / 模拟器）。
    */
   capsule?: { left: number; top: number; right: number; bottom: number } | null;
+  /**
+   * 冷启动 query（Milestone 8 / Step 4 好友挑战入口）。
+   * `undefined` → 宿主不提供 `getLaunchOptionsSync`。
+   */
+  launchQuery?: string;
 }
 
 function createFakeWx(options: FakeWxOptions = {}): FakeWx {
@@ -230,7 +238,8 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
   const storage = new Map<string, unknown>();
   const canvases: MockCanvas[] = [];
   const audio = createFakeAudioContext();
-  const showCbs: (() => void)[] = [];
+  const shared: Array<{ title: string; query?: string }> = [];
+  const showCbs: ((res: { scene?: number; query?: string }) => void)[] = [];
   const hideCbs: (() => void)[] = [];
   const interruptCbs: (() => void)[] = [];
   const touchStartCbs: ((e: WechatTouchEvent) => void)[] = [];
@@ -295,9 +304,11 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     vibrateShort: () => {
       vibrateCount += 1;
     },
-    shareAppMessage: () => undefined,
-    onShow: (cb: () => void) => showCbs.push(cb),
-    offShow: (cb: () => void) => {
+    shareAppMessage: (opts: { title: string; query?: string }) => {
+      shared.push({ title: opts.title, query: opts.query });
+    },
+    onShow: (cb: (res: { scene?: number; query?: string }) => void) => showCbs.push(cb),
+    offShow: (cb: (res: { scene?: number; query?: string }) => void) => {
       const i = showCbs.indexOf(cb);
       if (i >= 0) showCbs.splice(i, 1);
     },
@@ -312,6 +323,13 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
       if (i >= 0) interruptCbs.splice(i, 1);
     },
   } as unknown as WechatApi;
+
+  if (options.launchQuery !== undefined) {
+    (api as unknown as { getLaunchOptionsSync: () => unknown }).getLaunchOptionsSync = () => ({
+      scene: 1007,
+      query: options.launchQuery,
+    });
+  }
 
   const touch = {
     onTouchStart: (cb: (e: WechatTouchEvent) => void) => touchStartCbs.push(cb),
@@ -338,6 +356,7 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     audio,
     canvases,
     storage,
+    shared,
     get vibrateCount(): number {
       return vibrateCount;
     },
@@ -348,8 +367,10 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     emitHide(): void {
       for (const cb of hideCbs.slice()) cb();
     },
-    emitShow(): void {
-      for (const cb of showCbs.slice()) cb();
+    emitShow(query?: string): void {
+      for (const cb of showCbs.slice()) {
+        cb(query === undefined ? { scene: 1001 } : { scene: 1007, query });
+      }
     },
     emitAudioInterruption(): void {
       for (const cb of interruptCbs.slice()) cb();
@@ -394,6 +415,20 @@ function createApp(options: FakeWxOptions = {}): { app: WechatGameApp; wx: FakeW
     now: () => 0,
   });
   return { app, wx };
+}
+
+/**
+ * 把当前关卡里所有可破坏砖直接打空（走 `BrickGrid.damage`，计数同步递减）。
+ *
+ * 用于快速触发「通关」结算分支，避免在单测里模拟完整对局。
+ */
+function clearAllBricks(app: WechatGameApp): void {
+  const grid = app.currentEngine.grid;
+  for (let row = 0; row < grid.rows; row += 1) {
+    for (let col = 0; col < grid.cols; col += 1) {
+      grid.damage(col, row, 9999);
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -761,6 +796,72 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     for (const region of buildHudRegions(layout)) {
       assert.equal(rectsOverlap(region, fallback), false, `命中区 ${region.id} 与回退胶囊重叠`);
     }
+    app.stop();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Milestone 8 / Step 4：好友挑战闭环（微信端仿真）                     */
+  /* ---------------------------------------------------------------- */
+
+  it('冷启动 query 带挑战码：直接进入挑战局并弹出挑战提示', () => {
+    const code = encodeBuiltinChallengeCode(0, 42.5);
+    assert.ok(code);
+    const { app } = createApp({ launchQuery: `challenge=${code}` });
+    const info = app.currentChallengeInfo;
+    assert.equal(info.active, true);
+    assert.equal(info.referenceTimeSec, 42.5);
+    assert.match(info.levelId ?? '', /^challenge-/);
+    assert.equal(app.currentModalTitle, '好友挑战');
+    app.stop();
+  });
+
+  it('onShow 从后台带回 query 也能进入挑战局', () => {
+    const code = encodeBuiltinChallengeCode(1, 30);
+    assert.ok(code);
+    const { app, wx } = createApp();
+    assert.equal(app.currentChallengeInfo.active, false);
+    wx.emitShow(`challenge=${code}`);
+    assert.equal(app.currentChallengeInfo.active, true);
+    assert.equal(app.currentChallengeInfo.referenceTimeSec, 30);
+    app.stop();
+  });
+
+  it('挑战局结算可「分享战绩」，分享卡片带挑战码 query', async () => {
+    const code = encodeBuiltinChallengeCode(0, 42.5);
+    assert.ok(code);
+    const { app, wx } = createApp({ launchQuery: `challenge=${code}` });
+
+    // 关掉「好友挑战」提示弹窗（第 1 个动作 = 开始挑战）。
+    const layout = app.currentLayout;
+    const actionX = Math.round((layout.width - 428) / 2) + 214;
+    const actionY = 340 + 160 + 38;
+    let client = toClient(actionX, actionY);
+    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+
+    // 发球进入 PLAYING
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+    assert.equal(app.currentEngine.currentPhase, 'PLAYING');
+
+    // 清空全部可破坏砖 → 触发通关。
+    clearAllBricks(app);
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentEngine.currentPhase, 'WON');
+    assert.equal(app.currentModalTitle, '挑战成功！');
+
+    // 结算弹窗第 1 个动作 = 分享战绩。
+    assert.equal(app.hitTest(actionX, actionY), 'modal.action.0');
+    client = toClient(actionX, actionY);
+    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+    await flushAsync();
+
+    assert.equal(wx.shared.length, 1);
+    assert.ok((wx.shared[0]?.title ?? '').includes('碎砖大裂变'));
+    assert.ok((wx.shared[0]?.query ?? '').startsWith('challenge='));
+    assert.equal(app.currentModalTitle, '战绩已生成');
     app.stop();
   });
 });

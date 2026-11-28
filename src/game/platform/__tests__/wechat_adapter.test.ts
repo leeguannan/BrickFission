@@ -29,16 +29,20 @@ interface FakeAdState {
 }
 
 /** 构造微信宿主替身。 */
-function createFakeApi(options: { isEnded?: boolean } = {}): {
+function createFakeApi(
+  options: { isEnded?: boolean; launchQuery?: string } = {},
+): {
   api: WechatApi;
   storage: Map<string, unknown>;
   adState: FakeAdState;
   shared: Array<{ title: string; query?: string }>;
   lifecycle: Array<() => void>;
+  showCallbacks: Array<(res: { scene?: number; query?: string }) => void>;
 } {
   const storage = new Map<string, unknown>();
   const shared: Array<{ title: string; query?: string }> = [];
   const lifecycle: Array<() => void> = [];
+  const showCallbacks: Array<(res: { scene?: number; query?: string }) => void> = [];
   const adState: FakeAdState = {
     ad: null as unknown as WechatRewardedVideoAd,
     created: 0,
@@ -97,7 +101,8 @@ function createFakeApi(options: { isEnded?: boolean } = {}): {
       shared.push({ title: opts.title, query: opts.query });
     },
     onShow: (cb) => {
-      lifecycle.push(cb as unknown as () => void);
+      showCallbacks.push(cb);
+      lifecycle.push(() => cb({}));
     },
     offShow: () => undefined,
     onHide: (cb) => {
@@ -110,7 +115,11 @@ function createFakeApi(options: { isEnded?: boolean } = {}): {
     offAudioInterruptionBegin: () => undefined,
   };
 
-  return { api, storage, adState, shared, lifecycle };
+  if (options.launchQuery !== undefined) {
+    api.getLaunchOptionsSync = () => ({ scene: 1007, query: options.launchQuery });
+  }
+
+  return { api, storage, adState, shared, lifecycle, showCallbacks };
 }
 
 describe('platform / WechatAdapter 窗口与存档', () => {
@@ -206,5 +215,46 @@ describe('platform / WechatAdapter 生命周期与分享', () => {
       () => new WechatAdapter(),
       /globalThis\.wx|微信宿主对象/,
     );
+  });
+});
+
+describe('platform / WechatAdapter 挑战码 query 透传（Milestone 8 / Step 4）', () => {
+  it('冷启动 query 可从 getLaunchOptionsSync 读到', () => {
+    const { api } = createFakeApi({ launchQuery: 'challenge=ABC' });
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.getLaunchQuery(), 'challenge=ABC');
+  });
+
+  it('宿主不提供 getLaunchOptionsSync 时返回 null（不抛异常）', () => {
+    const { api } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.getLaunchQuery(), null);
+  });
+
+  it('宿主 API 抛异常时按「无挑战码」处理', () => {
+    const { api } = createFakeApi();
+    api.getLaunchOptionsSync = () => {
+      throw new Error('boom');
+    };
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.getLaunchQuery(), null);
+  });
+
+  it('onShow 带回 query 时订阅者收到该 query', () => {
+    const { api, showCallbacks } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const queries: string[] = [];
+    adapter.onShowQuery((query) => queries.push(query));
+    showCallbacks[0]?.({ scene: 1007, query: 'challenge=XYZ' });
+    assert.deepEqual(queries, ['challenge=XYZ']);
+  });
+
+  it('onShow 不带 query 时不触发订阅者', () => {
+    const { api, showCallbacks } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const queries: string[] = [];
+    adapter.onShowQuery((query) => queries.push(query));
+    showCallbacks[0]?.({ scene: 1001 });
+    assert.deepEqual(queries, []);
   });
 });

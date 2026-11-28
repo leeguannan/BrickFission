@@ -89,7 +89,7 @@ V1 虽以轻量耐玩为主，但必须跑通以下核心循环（Web 版即可�
 | **Step 1（当前 V1）** | 极致力学手感 + 双技能 + 音阶解压 + 自动化关卡工具 | 确定性 `GameEngine`、`IRenderer`、`LevelDefinition`、程序化音频 |
 | **Step 2（微策略爆破）**<br>✅ **已于 Milestone 5 交付** | 1. 炸弹/棱镜/引力微砖块<br>2. 挡板边缘“精准接球”积攒 Fever 激光球<br>3. 残局无人机自动扫尾 | `BrickRole` 的 `BOMB / PRISM / CORE` 已落地（BOMB 3×3 冲击波 + 连环引爆且不炸钢墙、PRISM 折射分裂、CORE 技能充能 + 有限穿透）；`PADDLE_HIT.offsetRatio` 已驱动精准接球与 Fever 暴走（**取 2× 伤害倍率分支，不做全场穿透**，理由见 `docs/00` §7.2）；`ENDGAME_ASSIST` 残局软追踪框架保持不变 |
 | **Step 3（轻肉鸽 + 动态关）** ✅ 已于 Milestone 7 交付 | 1. 局内“三选一”物理词条（火花/电弧/穿透/变大）<br>2. 动态旋转齿轮阵与像素 Boss | 已落地：`src/game/core/RogueSystem.ts`（6 种纯物理词条）+ `ROGUE_CHOICE` 阶段 + `GameEngine.chooseRogueBuff()`；`BrickGrid.rotateRegion()` 90° 置换实现旋转靶心；Boss 护盾 / 3 阶段 / 血条快照见 §9 |
-| **Step 4（UGC 社交裂变）** | 1. **玩家拍照/输入文字 1 秒自制关卡**<br>2. **微信好友挑战卡片与同图竞速榜** | `LevelGenerators.fromImageOrText` 纯 TS 编写，**可直接运行在微信小游戏前端**；`PlayerSaveData.bestTimesSec` 与 `shareAppMessage(query)` 已为“战绩卡片带关卡种子分享”铺平道路 |
+| **Step 4（UGC 社交裂变）** ✅ 已于 Milestone 8 交付 | 1. **玩家拍照/输入文字 1 秒自制关卡**<br>2. **微信好友挑战卡片与同图竞速** | 已落地：`src/game/levels/challengeCode.ts`（紧凑分享码 + CRC32 校验）与 `challengeSession.ts`（挑战会话 / 结算对比）；`LevelGenerators.fromImageOrText` 纯 TS 编写，**可直接运行在微信小游戏前端**；`PlayerSaveData.bestTimesSec` + `shareAppMessage(query)` 已接成「战绩卡片带挑战码分享」，微信侧走 `getLaunchOptionsSync`（冷启动）+ `wx.onShow`（热启动）双入口，详见 §10 |
 
 ---
 
@@ -327,3 +327,45 @@ dist-wechat/
 - E2E **7 条全绿**（新增第 7 条覆盖「选关 → 三选一面板 → 选词条生效 → Boss 血条可见」）。
 - `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线逐帧一致（Step 3 演示关不进 `BUILTIN_LEVELS`）。
 - `npm run build:wechat` 守门全过：`dist-wechat/game.js` **163.44KB**，禁用串全部未命中。
+
+---
+
+## 10. Milestone 8 / Step 4（UGC 分享竞速闭环）落地记录（2026-11-28）
+
+### 10.1 微信端新增能力
+
+| 能力 | 落地位置 | 说明 |
+| :--- | :--- | :--- |
+| 分享码编解码 | `src/game/levels/challengeCode.ts` + `src/game/levels/challengeSession.ts` | **纯 TS**，零 DOM 依赖，可直接进微信包；内置关载荷只传关卡序号（≈20 字符），自定义关载荷随码携带整张网格（符号表 + 游程压缩）；CRC32 校验，任何畸形 / 截断码一律返回 `null` |
+| 冷启动 query | `WechatAdapter.getLaunchQuery()` | 读 `wx.getLaunchOptionsSync()?.query`；宿主无该 API 或抛异常时返回 `null`（老基础库 / 模拟器安全） |
+| 热启动 query | `WechatApi.onShow(cb: (res: { scene?, query? }) => void)` + `WechatAdapter.onShowQuery(cb)` | 好友在聊天里点开转发卡片 → 小游戏从后台被唤起 → `wx.onShow` 带回 `query` → 直接进入挑战局 |
+| 挑战局载入 | `src/wechat/main.ts` `applyChallengeQuery()` | 与 Web 端共用 `openChallenge()`；**非法分享码静默忽略**，不会把游戏卡在启动阶段 |
+| 结算竞速 | `src/wechat/main.ts` `showWinModal()` + `evaluateChallenge()` | 以发起者用时为基准给出「挑战成功！/ 还差 X 秒 / 刷新纪录 🏆」；结算弹窗追加「分享战绩」动作（弹窗动作上限仍为 3，挑战局不显示「下一关」） |
+| 转发卡片 | `WechatAdapter.shareAppMessage({ title, query })` | 标题带《碎砖大裂变》品牌词 + 关卡名 + 用时；`query` 携带挑战码，对方点开即可挑战同一张图 |
+
+### 10.2 与 §2 合规红线的对照
+
+| 红线 | 本轮是否受影响 | 说明 |
+| :--- | :--- | :--- |
+| 主包 < 4MB、目标 < 500KB | ✅ 仍满足 | `dist-wechat/game.js` 实测 **171.60KB**（CP2 时 163.44KB），落在 150~300KB 目标区间内 |
+| 微信 `query` 长度上限 | ✅ 已规避 | 内置关分享码仅约 20 字符；自定义关分享码含网格会明显变长（关卡越大越长），**微信侧建议优先转发内置关挑战** |
+| 右上角胶囊避让 | ✅ 沿用 | 挑战提示 / 结算弹窗都在屏幕中部，不进入胶囊矩形 |
+| 底部 Banner 禁区 | ✅ 沿用 | 弹窗与 HUD 按钮的布局逻辑未改动 |
+| 禁 eval / new Function | ✅ 仍满足 | 打包守门 6 条禁用串全部未命中（分享码解码用手写 base64url + CRC32，**未引入 `eval` / `atob`**） |
+| 切后台自动 PAUSED + 音频挂起 | ✅ 仍满足 | `wx.onHide` / `wx.onAudioInterruptionBegin` 处理未改动；`wx.onShow` 只额外多透传一路 `query` |
+| 目录纯洁度 | ✅ 仍满足 | `src/game/core/` 禁用词命中 0；新增两个模块均为 `src/game/levels/` 下的纯 TS |
+
+### 10.3 已知限制（如实说明）
+
+1. **自定义关分享码偏长**：自定义关必须随码携带整张网格，40×40 量级的关卡码长可达数百字符；微信 `query` 有长度上限，实际分享场景**建议以内置关挑战为主**。
+2. **只做「同图竞速」，没有做排行榜**：微信好友挑战卡片是**点对点**的（分享码带发起者成绩），没有服务端榜单；`bestTimesSec` 只保存在本地存档。
+3. **分享码不含签名**：CRC32 只防传输损坏与误改，**不具备防伪能力**（任何人可自行构造码）。若后续要做「官方成绩认证」，需引入服务端签名。
+4. **未做真机验证**：本轮验证为「Node 伪宿主 + Playwright E2E + 打包产物纯净度」层面；真实机型上「点卡片 → 唤起 → 带 query 冷启动」的完整链路仍需真机复核。
+
+### 10.4 测试证据
+
+- 新增单测 **41 例**（levels 33 + platform 5 + wechat 3），总计 **367 例全绿**。
+- E2E **8 条全绿**（新增第 8 条覆盖「`?challenge=` 启动 → 挑战局 → 通关 → 分享战绩 → 分享码可再解析」）。
+- 微信运行时单测新增 3 条：冷启动 query 进挑战局、`onShow` 热启动 query 进挑战局、结算「分享战绩」把带 `challenge=` 的 query 交给 `wx.shareAppMessage`。
+- `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线逐帧一致。
+- `npm run build:wechat` 守门全过：`dist-wechat/game.js` **171.60KB**，禁用串全部未命中。

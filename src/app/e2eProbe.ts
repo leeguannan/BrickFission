@@ -94,6 +94,18 @@ export interface E2ETestState {
     phase: number;
     active: boolean;
   } | null;
+  /**
+   * Milestone 8 / Step 4：挑战会话状态（只读）。
+   *
+   * `active` 表示当前是好友挑战局；`referenceTimeSec` 是发起者的参考用时；
+   * `shareCode` 是可转发的分享码（用于验证「分享 → 再挑战」闭环）。
+   */
+  challenge: {
+    active: boolean;
+    referenceTimeSec: number | null;
+    levelId: string | null;
+    shareCode: string | null;
+  };
 }
 
 /** 探针 API。 */
@@ -121,6 +133,13 @@ export interface E2EProbeHost {
   getLevelIndex(): number;
   getDebugCounters(): E2EDebugCounters;
   getBalls(): Ball[];
+  /** Milestone 8 / Step 4：挑战会话快照（可选；未接入挑战时返回 null）。 */
+  getChallengeInfo?(): {
+    active: boolean;
+    referenceTimeSec: number | null;
+    levelId: string | null;
+    shareCode: string | null;
+  };
 }
 
 /** 幸存砖与垂直方向的最小夹角（度）。
@@ -210,6 +229,15 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
                 active: boss.active,
               }
             : null,
+        challenge: (() => {
+          const info = host.getChallengeInfo?.();
+          return {
+            active: info?.active ?? false,
+            referenceTimeSec: info?.referenceTimeSec ?? null,
+            levelId: info?.levelId ?? null,
+            shareCode: info?.shareCode ?? null,
+          };
+        })(),
       };
     },
 

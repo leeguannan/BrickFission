@@ -60,6 +60,13 @@ import {
 import type { AnyCanvas } from '../game/platform/AnyCanvas.js';
 import type { PlayerSaveData, SystemMetrics } from '../game/platform/IPlatformAdapter.js';
 import {
+  buildShareCode,
+  evaluateChallenge,
+  openChallenge,
+} from '../game/levels/challengeSession.js';
+import type { ChallengeOutcome, ChallengeSession } from '../game/levels/challengeSession.js';
+import { extractChallengeCode } from '../game/levels/challengeCode.js';
+import {
   SKIN_CATALOG,
   canAffordSkin,
   canTrialSkin,
@@ -183,6 +190,10 @@ export class WechatGameApp {
   /** 最近一次通关的基础金币（翻倍时复用）。 */
   private winBaseCoins = 0;
   private winElapsedSec = 0;
+  /** Milestone 8 / Step 4：当前挑战会话（好友转发进入的挑战局）。 */
+  private challengeSession: ChallengeSession | null = null;
+  /** Milestone 8 / Step 4：本次结算的挑战结论。 */
+  private challengeOutcome: ChallengeOutcome | null = null;
 
   /** 跨帧复用的脏砖缓冲（零 GC）。 */
   private readonly dirtyBricks: DirtyBrickUpdate[] = [];
@@ -344,6 +355,10 @@ export class WechatGameApp {
 
     this.audio.setMuted(this.muted);
     this.adapter.writeSaveData(this.save);
+
+    // Milestone 8 / Step 4：好友转发进入 → 启动参数里带挑战码。
+    this.adapter.onShowQuery((query) => this.applyChallengeQuery(query));
+    this.applyChallengeQuery(this.adapter.getLaunchQuery());
 
     this.running = true;
     this.lastFrameAt = this.now();
@@ -874,13 +889,19 @@ export class WechatGameApp {
   /** 通关结算弹窗（含金币翻倍激励）。 */
   private showWinModal(elapsedSec: number, baseCoins: number, doubled: boolean): void {
     const hasNext = this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
-    const body = doubled
+    const baseBody = doubled
       ? `基础奖励 ${baseCoins} 金币已翻倍，额外到账 ${baseCoins} 金币（当前 ${this.save.coins} 金币）`
       : `用时 ${elapsedSec.toFixed(1)} 秒 · 获得 ${baseCoins} 金币`;
+    const outcome = this.challengeOutcome;
     const actions: CanvasModalAction[] = [];
     const handlers: (() => void)[] = [];
+    if (outcome) {
+      // 挑战局：首要动作是「分享战绩」，把成绩变成新的挑战码发给好友。
+      actions.push({ id: 'share', label: '分享战绩', primary: true });
+      handlers.push(() => this.shareChallengeResult(elapsedSec));
+    }
     if (!doubled) {
-      actions.push({ id: 'double', label: '金币翻倍（观看激励）', primary: true });
+      actions.push({ id: 'double', label: '金币翻倍（观看激励）', primary: !outcome });
       handlers.push(() => void this.watchDoubleCoins(baseCoins));
     }
     actions.push({ id: 'restart', label: '重开本关' });
@@ -888,14 +909,84 @@ export class WechatGameApp {
       this.closeModal();
       this.restartLevel();
     });
-    if (hasNext) {
+    if (hasNext && !outcome) {
       actions.push({ id: 'next', label: '下一关' });
       handlers.push(() => {
         this.closeModal();
         this.switchLevel(this.levelIndex + 1);
       });
     }
-    this.showModal('通关！', body, actions, handlers);
+    const title = outcome ? outcome.title : '通关！';
+    const body = outcome ? `${outcome.body}\n${baseBody}` : baseBody;
+    this.showModal(title, body, actions, handlers);
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Milestone 8 / Step 4：UGC 分享竞速闭环                            */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 处理带挑战码的启动参数（冷启动 query 或 `onShow` 带回的 query）。
+   *
+   * 分享码非法时静默忽略 —— 一条坏链接不能让游戏起不来。
+   */
+  private applyChallengeQuery(query: string | null): void {
+    const code = extractChallengeCode(query);
+    if (!code) return;
+    const session = openChallenge(code);
+    if (!session) return;
+    this.loadChallengeSession(session);
+    this.showModal(
+      '好友挑战',
+      `收到一份挑战：${session.referenceTimeSec !== null ? `${session.referenceTimeSec.toFixed(1)} 秒` : '成绩未知'}。破掉它！`,
+      [{ id: 'start', label: '开始挑战', primary: true }],
+      [() => this.closeModal()],
+    );
+  }
+
+  /** 载入挑战会话。 */
+  private loadChallengeSession(session: ChallengeSession): void {
+    this.persistSkillStock();
+    this.challengeSession = session;
+    this.challengeOutcome = null;
+    this.trialSkinId = null;
+    this.engine = this.createEngine(session.config);
+    this.renderer.setSkin(this.effectiveSkinId);
+    this.afterLevelReload();
+  }
+
+  /** 当前关卡的可转发分享码（带我的用时）。 */
+  private currentShareCode(elapsedSec: number | null): string | null {
+    const session = this.challengeSession;
+    if (session) {
+      const builtinIndex = session.builtinLevelIndex;
+      const config = session.config;
+      return buildShareCode(config, builtinIndex, elapsedSec);
+    }
+    if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
+      return buildShareCode(getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT), null, elapsedSec);
+    }
+    return buildShareCode(getBuiltinRuntimeConfig(this.levelIndex), this.levelIndex, elapsedSec);
+  }
+
+  /**
+   * 分享战绩：生成带我用时的挑战码，通过微信转发卡片发给好友。
+   *
+   * `shareAppMessage` 的 `query` 会随卡片一起传给对方，对方点开即可直接
+   * 进入同一张图挑战。
+   */
+  private shareChallengeResult(elapsedSec: number): void {
+    const code = this.currentShareCode(elapsedSec);
+    if (!code) return;
+    const title = `《碎砖大裂变》我用 ${elapsedSec.toFixed(1)} 秒破了这一关，来挑战我的纪录！`;
+    this.adapter.shareAppMessage({ title, query: `challenge=${code}` });
+    this.closeModal();
+    this.showModal(
+      '战绩已生成',
+      `挑战码已随卡片发出。好友点开卡片即可挑战同一张图。`,
+      [{ id: 'ok', label: '好', primary: true }],
+      [() => this.closeModal()],
+    );
   }
 
   /** 失败复活弹窗。 */
@@ -1117,6 +1208,8 @@ export class WechatGameApp {
     this.persistSkillStock();
     this.levelIndex = safe;
     this.trialSkinId = null;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
     this.engine = this.createEngine(getBuiltinRuntimeConfig(safe));
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
@@ -1132,6 +1225,8 @@ export class WechatGameApp {
     this.persistSkillStock();
     this.levelIndex = BUILTIN_LEVEL_COUNT + safe;
     this.trialSkinId = null;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
     this.engine = this.createEngine(getStep3RuntimeConfig(safe));
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
@@ -1141,8 +1236,9 @@ export class WechatGameApp {
   private restartLevel(): void {
     this.persistSkillStock();
     this.trialSkinId = null;
-    const level =
-      this.levelIndex >= BUILTIN_LEVEL_COUNT
+    const level = this.challengeSession
+      ? this.challengeSession.config
+      : this.levelIndex >= BUILTIN_LEVEL_COUNT
         ? getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT)
         : getBuiltinRuntimeConfig(this.levelIndex);
     this.engine = this.createEngine(level);
@@ -1175,9 +1271,20 @@ export class WechatGameApp {
     if (this.resultShown) return;
     this.resultShown = true;
     const levelId = this.engine.levelId;
+
+    // Milestone 8 / Step 4：挑战局先算结论（要在写最佳成绩**之前**取旧值）。
+    const challenge = this.challengeSession;
+    const previousBest = challenge ? this.save.bestTimesSec[challenge.levelId] : undefined;
+    this.challengeOutcome = challenge
+      ? evaluateChallenge(challenge, elapsedSec, previousBest)
+      : null;
+
     const firstClear = this.save.bestTimesSec[levelId] === undefined;
     recordBestTime(this.save, levelId, elapsedSec);
-    unlockNextLevel(this.save, this.levelIndex);
+    // 挑战局是「别人发起的关卡」，不影响内置关卡解锁进度。
+    if (!challenge) {
+      unlockNextLevel(this.save, this.levelIndex);
+    }
 
     const remainingRatio = 1 - this.engine.remainingRatio;
     const baseCoins = grantClearReward(this.save, {
@@ -1210,8 +1317,9 @@ export class WechatGameApp {
     return {
       phase: this.engine.currentPhase,
       levelNo: this.levelIndex + 1,
-      levelName:
-        this.levelIndex >= BUILTIN_LEVEL_COUNT
+      levelName: this.challengeSession
+        ? '好友挑战关'
+        : this.levelIndex >= BUILTIN_LEVEL_COUNT
           ? (STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? 'Step 3')
           : getBuiltinLevel(this.levelIndex).name,
       remainingBreakable: this.engine.remainingBreakable,
@@ -1349,6 +1457,25 @@ export class WechatGameApp {
   /** 最近一次通关基础金币。 */
   get lastWinBaseCoins(): number {
     return this.winBaseCoins;
+  }
+
+  /**
+   * Milestone 8 / Step 4：当前挑战会话（只读，供测试与调试）。
+   *
+   * `active` 表示当前是好友挑战局；`referenceTimeSec` 是发起者的参考用时。
+   */
+  get currentChallengeInfo(): {
+    active: boolean;
+    referenceTimeSec: number | null;
+    levelId: string | null;
+    shareCode: string | null;
+  } {
+    return {
+      active: this.challengeSession !== null,
+      referenceTimeSec: this.challengeSession?.referenceTimeSec ?? null,
+      levelId: this.challengeSession?.levelId ?? null,
+      shareCode: this.currentShareCode(this.winElapsedSec || null),
+    };
   }
 }
 

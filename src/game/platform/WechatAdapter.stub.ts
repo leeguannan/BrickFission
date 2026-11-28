@@ -91,8 +91,14 @@ export interface WechatApi {
   removeStorageSync(key: string): void;
   vibrateShort(options: { type: 'light' | 'medium' | 'heavy' }): void;
   shareAppMessage(options: { title: string; imageUrl?: string; query?: string }): void;
-  onShow(cb: (res: { scene?: number }) => void): void;
-  offShow(cb: (res: { scene?: number }) => void): void;
+  /**
+   * 小游戏回到前台。
+   *
+   * `res.query` 是**本次进入时携带的启动参数**（好友转发时微信会把它塞进来），
+   * Step 4 的挑战码就走这条路进入游戏。
+   */
+  onShow(cb: (res: { scene?: number; query?: string }) => void): void;
+  offShow(cb: (res: { scene?: number; query?: string }) => void): void;
   onHide(cb: () => void): void;
   offHide(cb: () => void): void;
   onAudioInterruptionBegin(cb: () => void): void;
@@ -103,6 +109,13 @@ export interface WechatApi {
    * 老版本基础库与部分开发者工具模拟器不提供该 API，调用方必须按「可缺失」处理。
    */
   getMenuButtonBoundingClientRect?(): WechatMenuButtonRect;
+  /**
+   * 冷启动时的启动参数（可选）。
+   *
+   * 好友转发进入小游戏时，挑战码在 `query` 字段里；老基础库可能不提供本 API，
+   * 调用方必须按「可缺失」处理。
+   */
+  getLaunchOptionsSync?(): { scene?: number; query?: string };
 }
 
 /** 默认分享文案（带品牌词，符合 docs/04 §1.3 要求）。 */
@@ -133,6 +146,8 @@ export class WechatAdapter implements IPlatformAdapter {
   private readonly shareTitle: string;
   private readonly lifecycleCbs = new Set<(state: 'show' | 'hide') => void>();
   private readonly bannerCbs = new Set<(visible: boolean) => void>();
+  /** Milestone 8 / Step 4：`onShow` 携带的启动参数订阅者（挑战码入口）。 */
+  private readonly queryCbs = new Set<(query: string) => void>();
   private bannerVisible = false;
 
   /** 激励视频广告位单例（微信侧要求复用同一实例）。 */
@@ -140,8 +155,12 @@ export class WechatAdapter implements IPlatformAdapter {
   /** 防重入：同一时刻只允许一次激励视频流程。 */
   private adPending = false;
 
-  private readonly onShow = (): void => {
+  private readonly onShow = (res?: { scene?: number; query?: string }): void => {
     this.lifecycleCbs.forEach((cb) => cb('show'));
+    const query = res?.query;
+    if (typeof query === 'string' && query.length > 0) {
+      this.queryCbs.forEach((cb) => cb(query));
+    }
   };
   private readonly onHide = (): void => {
     this.lifecycleCbs.forEach((cb) => cb('hide'));
@@ -321,6 +340,36 @@ export class WechatAdapter implements IPlatformAdapter {
     this.lifecycleCbs.add(cb);
   }
 
+  /* ---------------------------------------------------------------- */
+  /* Milestone 8 / Step 4：启动参数（挑战码入口）                        */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 读取冷启动时携带的启动参数 `query`。
+   *
+   * 好友转发进入小游戏时，微信会把转发参数放进 `query`；老基础库可能没有
+   * `getLaunchOptionsSync`，此时返回 null（调用方按「无挑战码」处理）。
+   */
+  getLaunchQuery(): string | null {
+    try {
+      const options = this.api.getLaunchOptionsSync?.();
+      const query = options?.query;
+      return typeof query === 'string' && query.length > 0 ? query : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 订阅「每次回到前台时携带的启动参数」。
+   *
+   * 好友在聊天里点开转发链接 → 小游戏从后台被唤起 → `wx.onShow` 带回 `query`，
+   * 由此直接进入好友挑战局。
+   */
+  onShowQuery(cb: (query: string) => void): void {
+    this.queryCbs.add(cb);
+  }
+
   /** 释放生命周期监听（微信端切页面时调用）。 */
   dispose(): void {
     this.api.offShow(this.onShow);
@@ -328,6 +377,7 @@ export class WechatAdapter implements IPlatformAdapter {
     this.api.offAudioInterruptionBegin(this.onAudioInterruption);
     this.lifecycleCbs.clear();
     this.bannerCbs.clear();
+    this.queryCbs.clear();
     this.rewardedAd = null;
     this.adPending = false;
   }
