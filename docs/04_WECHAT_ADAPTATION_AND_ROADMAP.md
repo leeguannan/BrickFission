@@ -347,7 +347,7 @@ dist-wechat/
 
 | 红线 | 本轮是否受影响 | 说明 |
 | :--- | :--- | :--- |
-| 主包 < 4MB、目标 < 500KB | ✅ 仍满足 | `dist-wechat/game.js` 实测 **171.60KB**（CP2 时 163.44KB），落在 150~300KB 目标区间内 |
+| 主包 < 4MB、目标 < 500KB | ✅ 仍满足 | `dist-wechat/game.js` 实测 **172.63KB**（CP2 时 163.44KB），落在 150~300KB 目标区间内 |
 | 微信 `query` 长度上限 | ✅ 已规避 | 内置关分享码仅约 20 字符；自定义关分享码含网格会明显变长（关卡越大越长），**微信侧建议优先转发内置关挑战** |
 | 右上角胶囊避让 | ✅ 沿用 | 挑战提示 / 结算弹窗都在屏幕中部，不进入胶囊矩形 |
 | 底部 Banner 禁区 | ✅ 沿用 | 弹窗与 HUD 按钮的布局逻辑未改动 |
@@ -364,8 +364,38 @@ dist-wechat/
 
 ### 10.4 测试证据
 
-- 新增单测 **41 例**（levels 33 + platform 5 + wechat 3），总计 **367 例全绿**。
-- E2E **8 条全绿**（新增第 8 条覆盖「`?challenge=` 启动 → 挑战局 → 通关 → 分享战绩 → 分享码可再解析」）。
+- 新增单测 **41 例**（levels 33 + platform 5 + wechat 3），总计 **367 例全绿**（评审修复轮后为 **384 例**）。
+- E2E **8 条全绿**（新增第 8 条覆盖「`?challenge=` 启动 → 挑战局 → 通关 → 分享战绩 → 分享码可再解析」；评审修复轮后为 **9 条**）。
 - 微信运行时单测新增 3 条：冷启动 query 进挑战局、`onShow` 热启动 query 进挑战局、结算「分享战绩」把带 `challenge=` 的 query 交给 `wx.shareAppMessage`。
 - `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线逐帧一致。
-- `npm run build:wechat` 守门全过：`dist-wechat/game.js` **171.60KB**，禁用串全部未命中。
+- `npm run build:wechat` 守门全过：`dist-wechat/game.js` **171.60KB**（评审修复轮后 **172.63KB**），禁用串全部未命中。
+
+---
+
+## 11. 代码评审修复轮落地记录（2026-11-29）
+
+针对 CP1~CP3 的代码评审结论，本轮修复了 **5 组微信真机 / 内核边界问题**，其中 3 组直接影响微信端 Step 3 / Step 4 的真机可用性。
+
+### 11.1 微信端修复
+
+| 问题 | 根因 | 修复 | 证据 |
+| :--- | :--- | :--- | :--- |
+| 好友挑战冷/热启动在真机静默失效 | `wx.getLaunchOptionsSync().query` 与 `wx.onShow(res).query` 真机通常是**对象**（`{ challenge: 'xxx' }`），原实现只认字符串 | `WechatAdapter.stub.ts` 新增 `WechatLaunchQuery` 类型 + `normalizeWechatQuery()`；`onShow` / `getLaunchQuery()` 统一规整为查询串；`challengeCode.extractChallengeCode()` 同时接受 `string \| Record<string, unknown>` | 微信运行时单测新增 3 条（对象形态冷启动 / `onShow` 对象形态 / 短参数名 `c`） |
+| 挑战码解析依赖全局 `URLSearchParams` | 微信部分基础库没有该全局，`new URLSearchParams(...)` 抛错被 try/catch 吞掉 → 永远返回 null | `challengeCode.ts` 改为纯 TS 手写 `parseQueryPairs()` / `decodeQueryComponent()` | 单测「手写解析不依赖 URLSearchParams 全局」；产物内 `URLSearchParams` 命中 **0** |
+| 旋转靶心关卡画面不更新 | `src/wechat/main.ts` 的 `renderFrame` 写死 `fullRebuildBricks: false`，增量重绘无法表达「砖块被搬到别的格子」 | 改用 `e.consumeBrickLayoutDirty()`，与 Web 端一致 | 微信运行时单测「旋转靶心关卡会触发砖层整层重建」 |
+
+### 11.2 主动发起挑战（补齐 UGC 闭环入口）
+
+此前玩家必须先收到别人的分享链接才能发起挑战。本轮在 **Web 与微信的通关弹窗**都新增了首个动作「生成挑战码」，普通内置关、Step 3 挑战关与 Studio 自定义关都能直接导出可转发挑战码；微信端弹窗动作数保持 **≤3**（与 `CanvasHitTester` / `CanvasHudRenderer` 的上限一致），排版不溢出。Web 端 `currentShareCode()` 原本在非自定义关直接返回 `null`（死代码），已按四条路径分别导出。
+
+### 11.3 内核边界修复
+
+- **`BrickGrid.rotateRegion()`**：原实现是上下翻转，不是顺时针 90°，已改为「旧 (r,c) → 新 (c, size-1-r)」；单测改为**严格校验四角**并在转 4 次后回到原位。
+- **`BrickGrid.removeDestructible()`**：移除可破坏列表末尾元素时会把自身写回 slot，导致已摧毁的砖残留在列表里；已加 `last !== flatIndex` 保护，单测断言「销毁最后一块可破坏砖后 `nearestDestructible()` 返回 null」。
+- **`GameEngine.onBrickDamaged()`**：见到任意一格 Boss 被摧毁就判定击败；已改为「所有本体砖都被摧毁」才派发 `BOSS_DEFEATED`，兼容多格 Boss。
+
+### 11.4 本轮实测
+
+- 单测 **384 例全绿**（新增 17 例）；E2E **9 条全绿**（新增「主动发起挑战」链路）。
+- `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线逐帧一致。
+- `npm run build:wechat`：`dist-wechat/game.js` **172.63KB**，6 条禁用串零命中，`URLSearchParams` 命中 0。

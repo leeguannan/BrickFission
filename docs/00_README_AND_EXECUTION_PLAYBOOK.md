@@ -113,6 +113,7 @@ src/
 | M6 | 微信小游戏无 DOM 运行时与打包链路：`src/wechat/main.ts`（无 DOM 壳层）、`src/game/render/CanvasHudRenderer.ts`（Canvas 版 HUD + 弹窗）、`src/game/platform/CanvasHitTester.ts`（纯逻辑命中区）、`scripts/build-wechat.ts`（`npm run build:wechat`） | 见 §8 | 新增 38 例单测（总计 280 例）；`dist-wechat/game.js` 实测 **139.96KB**（上限 500KB）；产物零 `document.` / `window.` / `HTMLCanvasElement` / `localStorage` / `eval(` / `new Function(`；CI 新增「微信打包 + 产物纯净度复核」两步 |
 | CP2 | Step 3 轻肉鸽「三选一」词条（6 种纯物理词条）+ 像素 Boss（护盾 / 阶段 / 血条）+ 旋转靶心动态阵型 + 3 个 Step3 演示关 + Web/微信双端 UI | 见 §9 | 新增 **40 例**单测（总计 **326 例**）；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`npm run test:e2e` **7 条**全绿；`dist-wechat/game.js` **163.44KB** |
 | CP3 | Step 4 UGC 分享竞速闭环：`src/game/levels/challengeCode.ts` + `challengeSession.ts`（纯 TS 分享码编解码）、Web `?challenge=` 启动解析、微信 `onShow query` 冷/热启动解析、结算弹窗「挑战成功 / 刷新纪录 / 分享战绩」+ `shareAppMessage` 转发卡片 | 见 §10 | 新增 **41 例**单测（总计 **367 例**）；`npm run test:e2e` **8 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **171.60KB** |
+| 评审修复轮 | 微信真机 query 对象形态 + 去 `URLSearchParams`、微信端旋转靶心整层重建、`rotateRegion` 顺时针修正、多格 Boss 判定、可破坏列表末尾移除保护、主动发起挑战入口 | 见 §11 | 新增 **17 例**单测（总计 **384 例**）；`npm run test:e2e` **9 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **172.63KB**；产物内 `URLSearchParams` 命中 **0** |
 
 ### 5.1 已知文档口径差（提交前如实标注）
 
@@ -134,22 +135,22 @@ src/
 | 命令 | 作用 | 当前结果 |
 | :--- | :--- | :--- |
 | `npm run lint` | `tsc -p tsconfig.core.json --noEmit && tsc --noEmit`（内核纯净 + 全量类型） | 零报错 |
-| `npm test` | `node:test` 单元测试（core / render / levels / platform / ai / studio / wechat） | 367 例全绿 |
+| `npm test` | `node:test` 单元测试（core / render / levels / platform / ai / studio / wechat） | 384 例全绿 |
 | `npm run bench` | 满池物理压测（引擎球池上限 200 球） | 平均 0.007~0.011ms/帧 |
 | `npm run test:bot` | 20 关 AI 无头通关回归（`scripts/test-levels-playthrough.ts`） | **V1 拍板基线**：17/20 通关 + 无 NaN/不可恢复 LOST + 全关破砖率 ≥70% + 单关 ≤300s → 实测 **17/20**，最低破砖率 70.2%（第 09 关），**exit 0** |
 | `npm run test:bot:ci` | 同 `test:bot`（保留别名，CI 与本地同一门禁） | 同上 |
-| `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | 8 条链路全绿 |
+| `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | 9 条链路全绿 |
 | `npm run test:all` | 上述六步串行执行（宽松档口径） | 全绿 |
 | `npm run test:ai` | 仅机器人 AI 单元测试（`src/game/ai/__tests__/`） | 15 例全绿 |
-| `npm run build` | Vite 生产构建 | 产物 JS 188.47KB（gzip 56.06KB），远低于 500KB 目标 |
-| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **171.60KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过 |
+| `npm run build` | Vite 生产构建 | 产物 JS 189.10KB（gzip 56.25KB），远低于 500KB 目标 |
+| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **172.63KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过，产物内 `URLSearchParams` 命中 0 |
 
 ### 6.2 分层结构
 
-* **单元测试层**：`src/game/core/__tests__/`、`src/game/render/__tests__/`、`src/game/levels/__tests__/`、`src/game/platform/__tests__/`、`src/studio/__tests__/`、`src/wechat/__tests__/`，共 367 例。
+* **单元测试层**：`src/game/core/__tests__/`、`src/game/render/__tests__/`、`src/game/levels/__tests__/`、`src/game/platform/__tests__/`、`src/studio/__tests__/`、`src/wechat/__tests__/`，共 384 例。
 * **AI 通关回归层**：`src/game/ai/BotBrain.ts` 是**纯逻辑**接球 AI（走廊检测 + 目标选取 + 偏转反解 + 多球接球贪心），与 `GameEngine` 共用同一套物理；`scripts/test-levels-playthrough.ts` 用它驱动 20 个内置关卡，断言无 NaN、无 LOST 提前失败、每关破砖进度达标。
-* **浏览器端到端层**：`playwright.config.ts` 自动拉起 Vite dev server（Chromium headless）；`tests/e2e/game.spec.ts` 覆盖启动健康度、输入链路、玩法链路、商业化链路、Level Studio、Step 2 状态探针、Step 3 三选一 / Boss、Step 4 好友挑战八条链路。
-* **微信运行时层**：`src/wechat/__tests__/wechat_runtime.test.ts` 在纯 Node 里构造完整 `globalThis.wx` 伪宿主（画布 2D 上下文 / 触摸 / windowInfo / storage / 激励视频 / WebAudioContext / 启动 query），直接驱动微信入口跑 300+ 帧，验证启动发球、拖动控板、触发技能、点击 HUD 暂停·商店·结算复活、切后台自动暂停并挂起音频、好友挑战冷/热启动与战绩分享。
+* **浏览器端到端层**：`playwright.config.ts` 自动拉起 Vite dev server（Chromium headless）；`tests/e2e/game.spec.ts` 覆盖启动健康度、输入链路、玩法链路、商业化链路、Level Studio、Step 2 状态探针、Step 3 三选一 / Boss、Step 4 好友挑战与「主动发起挑战」九条链路。
+* **微信运行时层**：`src/wechat/__tests__/wechat_runtime.test.ts` 在纯 Node 里构造完整 `globalThis.wx` 伪宿主（画布 2D 上下文 / 触摸 / windowInfo / storage / 激励视频 / WebAudioContext / 启动 query），直接驱动微信入口跑 300+ 帧，验证启动发球、拖动控板、触发技能、点击 HUD 暂停·商店·结算复活、切后台自动暂停并挂起音频、好友挑战冷/热启动（**字符串与对象两种 query 形态**）与战绩分享、普通关主动发起挑战、Step 3 选关与旋转靶心整层重建。
 * **CI 层**：`.github/workflows/ci.yml` 在 push/PR 上依次执行内核纯净度 grep、危险动态执行 grep、`lint`、`test`、`bench`、`test:bot`、安装 Chromium 后跑 `test:e2e`（失败上传截图与报告 Artifact）、`build` 并断言产物 JS < 500KB、`build:wechat` 并复核微信产物体积与禁用串。
 
 ### 6.3 E2E 测试探针（无作弊后门）
@@ -524,3 +525,43 @@ src/
 3. **TS 循环内的类型收窄**：`assert.ok(payload)` 不会让 TS 收窄出非空类型，循环里再用 `arr[i]!` 会触发 **TS7022**；改用 `if (!payload) throw new Error(...)` 显式收窄 + 给元素加类型注解即可。
 4. **微信 `onShow` 回调签名扩展会波及测试替身**：`WechatApi.onShow` 从 `() => void` 变成 `(res) => void` 后，适配器单测与运行时单测里的假宿主都必须同步改类型，否则编译期就红。
 5. **`getLaunchOptionsSync` 可能不存在**：老基础库 / 模拟器没有该 API，调用方必须容错（`getLaunchQuery()` 内部 try/catch，异常与缺失都按「无挑战码」处理）。
+
+---
+
+## 11. 代码评审修复轮交付说明（2026-11-29）
+
+### 11.1 交付内容
+
+本轮针对 CP1~CP3 交付后的代码评审结论，**一次性修复 5 组问题**并补齐回归单测：
+
+| 编号 | 问题 | 修复位置 |
+| :--- | :--- | :--- |
+| P0-1a | 微信真机 `getLaunchOptionsSync().query` / `onShow(res).query` 通常是**对象**而非字符串，原实现只认字符串 → 挑战码冷/热启动静默失效 | `src/game/platform/WechatAdapter.stub.ts`：新增 `WechatLaunchQuery` 类型与 `normalizeWechatQuery()`，`onShow` / `getLaunchQuery()` 统一规整为查询串 |
+| P0-1b | `extractChallengeCode()` 依赖全局 `new URLSearchParams(...)`，微信部分基础库没有该全局 → try/catch 静默返回 null | `src/game/levels/challengeCode.ts`：改为纯 TS 手写 `parseQueryPairs()` / `decodeQueryComponent()`，并支持 `string \| Record<string, unknown>` |
+| P0-2 | 微信端 `renderFrame` 写死 `fullRebuildBricks: false` → 旋转靶心搬砖后画面不更新 | `src/wechat/main.ts`：改用 `e.consumeBrickLayoutDirty()`，与 Web 端对齐 |
+| P0-3 | `BrickGrid.rotateRegion()` 的搬运索引写成了上下翻转，不是顺时针 90° | `src/game/core/BrickGrid.ts`：改为 `scratch[(size - 1 - c) * size + r]`（旧 (r,c) → 新 (c, size-1-r)） |
+| P1-4a | Web `currentShareCode()` 在非自定义关直接 `return null`（死代码）→ 内置关 / Step 3 关无法生成挑战码 | `src/app/main.ts`：按「挑战局 / Studio 自定义 / Step 3 / 内置关」四条路径分别导出 |
+| P1-4b | 玩家必须先收到别人链接才能发起挑战 | Web 与微信通关弹窗新增首个动作「生成挑战码」（微信端按钮数保持 ≤3，排版不溢出） |
+| P1-5a | 微信端暂停面板 / 选关面板不认 Step 3 挑战关 | `src/wechat/main.ts`：新增 `totalLevelCount()` / `currentLevelName()`，选关总关数 = 20 内置 + 3 个 Step 3 |
+| P1-5b | `GameEngine.onBrickDamaged()` 见到「任意一格 Boss 被摧毁」就判定击败，不兼容多格 Boss | `src/game/core/GameEngine.ts`：改为 `destroyed && this.currentBossHp() <= 0` |
+| P1-5c | `BrickGrid.removeDestructible()` 移除列表末尾元素时会把自身写回 slot → 已摧毁的砖残留在可破坏列表里 | `src/game/core/BrickGrid.ts`：增加 `last !== flatIndex` 保护 |
+
+### 11.2 测试证据
+
+| 项目 | 数值 |
+| :--- | :--- |
+| 新增单测 | **17 例**（core 2 + levels 2 + platform 5 + wechat 6 + e2e 1 + 既有文件补强 1） |
+| 单测总计 | **384 例全绿**（修复前 367 例） |
+| E2E | **9 条全绿**（新增第 9 条「主动发起挑战：普通关通关后可直接生成挑战码并转发」） |
+| `npm run lint` | 零报错（`tsc -p tsconfig.core.json --noEmit` + `tsc --noEmit`） |
+| `npm run bench` | 199 球 / 3000 帧，平均 0.000ms、P95 0.000ms、最大 0.008ms、无 NaN |
+| `npm run test:bot` | **17/20 通关、最低破砖率 70.2%（第 09 关）、无 NaN 无 LOST**，与 V1 基线逐帧一致 |
+| `npm run build` | index.html 4.79KB / CSS 12.02KB（gzip 3.30KB）/ JS 189.10KB（gzip 56.25KB） |
+| `npm run build:wechat` | `dist-wechat/game.js` **172.63KB**，6 条禁用串全部未命中，`URLSearchParams` 命中 **0** |
+| 内核纯净度 | `src/game/core/` 禁用词命中 **0** |
+
+### 11.3 本轮踩坑记录
+
+1. **「修复前后的行为差异」必须用单测钉死**：本轮把 `rotateRegion` 与 `removeDestructible` 两处修复**临时回退**后重跑单测，确认新增的两条用例分别失败（`旋转靶心：顺时针 90° 精确搬移四角的砖块`、`销毁最后一块可破坏砖后可破坏列表不留残渣`），再恢复修复 → 证明用例真的能捕获旧缺陷，而不是恒真断言。
+2. **旋转方向的断言要按「旧格 → 新格」写**：顺时针 90° 的映射是「旧 (r,c) → 新 (c, size-1-r)」，四角对应 (18,2)→(23,2)、(23,2)→(23,7)、(23,7)→(18,7)、(18,7)→(18,2)；第一次写反了目标格导致误判「实现有 bug」。
+3. **适配器只做透传，「是否挑战局」由上层判定**：`normalizeWechatQuery({ from: 'friend' })` 会得到 `'from=friend'` 并照常投递给订阅者，是否含挑战码交给 `extractChallengeCode()` 判断；对象字段值非字符串时直接忽略。

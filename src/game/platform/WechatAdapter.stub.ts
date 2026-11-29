@@ -96,9 +96,12 @@ export interface WechatApi {
    *
    * `res.query` 是**本次进入时携带的启动参数**（好友转发时微信会把它塞进来），
    * Step 4 的挑战码就走这条路进入游戏。
+   *
+   * 注意：真机上的 `query` 通常是**对象**（如 `{ challenge: 'xxx' }`），
+   * 少数场景才是字符串，故类型同时接受两者。
    */
-  onShow(cb: (res: { scene?: number; query?: string }) => void): void;
-  offShow(cb: (res: { scene?: number; query?: string }) => void): void;
+  onShow(cb: (res: { scene?: number; query?: WechatLaunchQuery }) => void): void;
+  offShow(cb: (res: { scene?: number; query?: WechatLaunchQuery }) => void): void;
   onHide(cb: () => void): void;
   offHide(cb: () => void): void;
   onAudioInterruptionBegin(cb: () => void): void;
@@ -113,9 +116,41 @@ export interface WechatApi {
    * 冷启动时的启动参数（可选）。
    *
    * 好友转发进入小游戏时，挑战码在 `query` 字段里；老基础库可能不提供本 API，
-   * 调用方必须按「可缺失」处理。
+   * 调用方必须按「可缺失」处理。`query` 可能是对象或字符串，见 `WechatLaunchQuery`。
    */
-  getLaunchOptionsSync?(): { scene?: number; query?: string };
+  getLaunchOptionsSync?(): { scene?: number; query?: WechatLaunchQuery };
+}
+
+/**
+ * 微信启动参数 `query` 的可能形态。
+ *
+ * - 真机 `wx.onShow(res)` / `wx.getLaunchOptionsSync()`：通常是**对象**
+ *   （如 `{ challenge: 'AbC-_123' }`），值都是字符串；
+ * - 部分场景 / 转发链接：也可能是已经拼好的 query 串（如 `challenge=AbC-_123`）。
+ */
+export type WechatLaunchQuery = string | Record<string, string | undefined> | undefined;
+
+/**
+ * 把微信启动参数统一规整成 query 串。
+ *
+ * 对象形态会被序列化成 `k=v&k=v`（值做百分号编码）；字符串形态原样返回（去空白）。
+ * 无法解析出任何参数时返回 null。
+ */
+export function normalizeWechatQuery(query: WechatLaunchQuery): string | null {
+  if (typeof query === 'string') {
+    const trimmed = query.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (query && typeof query === 'object') {
+    const parts: string[] = [];
+    for (const key of Object.keys(query)) {
+      const value = query[key];
+      if (typeof value !== 'string' || value.length === 0) continue;
+      parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    }
+    return parts.length > 0 ? parts.join('&') : null;
+  }
+  return null;
 }
 
 /** 默认分享文案（带品牌词，符合 docs/04 §1.3 要求）。 */
@@ -155,10 +190,11 @@ export class WechatAdapter implements IPlatformAdapter {
   /** 防重入：同一时刻只允许一次激励视频流程。 */
   private adPending = false;
 
-  private readonly onShow = (res?: { scene?: number; query?: string }): void => {
+  private readonly onShow = (res?: { scene?: number; query?: WechatLaunchQuery }): void => {
     this.lifecycleCbs.forEach((cb) => cb('show'));
-    const query = res?.query;
-    if (typeof query === 'string' && query.length > 0) {
+    // 真机 `res.query` 通常是对象（`{ challenge: 'xxx' }`），这里统一规整成 query 串。
+    const query = normalizeWechatQuery(res?.query);
+    if (query) {
       this.queryCbs.forEach((cb) => cb(query));
     }
   };
@@ -349,12 +385,14 @@ export class WechatAdapter implements IPlatformAdapter {
    *
    * 好友转发进入小游戏时，微信会把转发参数放进 `query`；老基础库可能没有
    * `getLaunchOptionsSync`，此时返回 null（调用方按「无挑战码」处理）。
+   *
+   * 真机上的 `query` 通常是**对象**（如 `{ challenge: 'xxx' }`），这里统一
+   * 规整成 query 串再交给上层解析。
    */
   getLaunchQuery(): string | null {
     try {
       const options = this.api.getLaunchOptionsSync?.();
-      const query = options?.query;
-      return typeof query === 'string' && query.length > 0 ? query : null;
+      return normalizeWechatQuery(options?.query);
     } catch {
       return null;
     }

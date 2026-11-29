@@ -310,10 +310,12 @@ export class BrickGrid {
         scratch[r * size + c] = this.cells[(r0 + r) * this.cols + (c0 + c)]!;
       }
     }
-    // 2) 顺时针 90°：新位置 (c, r) ← 旧位置 (size - 1 - r, c)。
+    // 2) 顺时针 90°：旧位置 (r, c) → 新位置 (c, size - 1 - r)，
+    //    即新位置 (r', c') ← 旧位置 (size - 1 - c', r')。
+    //    注意：写成 (size - 1 - r) 只是上下翻转，不是旋转。
     for (let r = 0; r < size; r++) {
       for (let c = 0; c < size; c++) {
-        this.cells[(r0 + r) * this.cols + (c0 + c)] = scratch[(size - 1 - r) * size + c]!;
+        this.cells[(r0 + r) * this.cols + (c0 + c)] = scratch[(size - 1 - c) * size + r]!;
       }
     }
     // 3) 重建可破坏砖索引表。
@@ -341,7 +343,9 @@ export class BrickGrid {
     const slot = this.destructibleSlot[flatIndex] ?? -1;
     if (slot < 0) return;
     const last = this.destructible.pop();
-    if (last !== undefined) {
+    // 移除的正好是列表末尾元素时，`last === flatIndex`，
+    // 不能再把它写回 slot（否则会把自己塞回已移除的位置并让数组多出一格）。
+    if (last !== undefined && last !== flatIndex) {
       this.destructible[slot] = last;
       this.destructibleSlot[last] = slot;
     }

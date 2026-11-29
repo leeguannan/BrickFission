@@ -29,7 +29,7 @@ import {
   type WechatTouchEvent,
 } from '../main.js';
 import { encodeBuiltinChallengeCode } from '../../game/levels/challengeCode.js';
-import type { WechatApi } from '../../game/platform/WechatAdapter.stub.js';
+import type { WechatApi, WechatLaunchQuery } from '../../game/platform/WechatAdapter.stub.js';
 import type { WechatTouchApi } from '../main.js';
 
 /* ------------------------------------------------------------------ */
@@ -201,8 +201,8 @@ interface FakeWx {
   completeRewardedAd(isEnded: boolean): void;
   /** 模拟切后台。 */
   emitHide(): void;
-  /** 模拟回前台（可携带启动参数 query）。 */
-  emitShow(query?: string): void;
+  /** 模拟回前台（可携带启动参数 query：字符串或对象形态）。 */
+  emitShow(query?: string | Record<string, string>): void;
   /** 模拟音频被打断（来电 / 其他 App 抢占）。 */
   emitAudioInterruption(): void;
   /** 派发触摸事件。 */
@@ -226,8 +226,11 @@ interface FakeWxOptions {
   /**
    * 冷启动 query（Milestone 8 / Step 4 好友挑战入口）。
    * `undefined` → 宿主不提供 `getLaunchOptionsSync`。
+   *
+   * 真机通常传**对象**（`{ challenge: 'xxx' }`），字符串是少数场景；
+   * 两种都要能进挑战局。
    */
-  launchQuery?: string;
+  launchQuery?: string | Record<string, string>;
 }
 
 function createFakeWx(options: FakeWxOptions = {}): FakeWx {
@@ -239,7 +242,7 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
   const canvases: MockCanvas[] = [];
   const audio = createFakeAudioContext();
   const shared: Array<{ title: string; query?: string }> = [];
-  const showCbs: ((res: { scene?: number; query?: string }) => void)[] = [];
+  const showCbs: ((res: { scene?: number; query?: WechatLaunchQuery }) => void)[] = [];
   const hideCbs: (() => void)[] = [];
   const interruptCbs: (() => void)[] = [];
   const touchStartCbs: ((e: WechatTouchEvent) => void)[] = [];
@@ -307,8 +310,8 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     shareAppMessage: (opts: { title: string; query?: string }) => {
       shared.push({ title: opts.title, query: opts.query });
     },
-    onShow: (cb: (res: { scene?: number; query?: string }) => void) => showCbs.push(cb),
-    offShow: (cb: (res: { scene?: number; query?: string }) => void) => {
+    onShow: (cb: (res: { scene?: number; query?: WechatLaunchQuery }) => void) => showCbs.push(cb),
+    offShow: (cb: (res: { scene?: number; query?: WechatLaunchQuery }) => void) => {
       const i = showCbs.indexOf(cb);
       if (i >= 0) showCbs.splice(i, 1);
     },
@@ -367,7 +370,7 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     emitHide(): void {
       for (const cb of hideCbs.slice()) cb();
     },
-    emitShow(query?: string): void {
+    emitShow(query?: string | Record<string, string>): void {
       for (const cb of showCbs.slice()) {
         cb(query === undefined ? { scene: 1001 } : { scene: 1007, query });
       }
@@ -862,6 +865,122 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     assert.ok((wx.shared[0]?.title ?? '').includes('碎砖大裂变'));
     assert.ok((wx.shared[0]?.query ?? '').startsWith('challenge='));
     assert.equal(app.currentModalTitle, '战绩已生成');
+    app.stop();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 真机启动参数：query 为对象形态                                   */
+  /* ---------------------------------------------------------------- */
+
+  it('冷启动 query 为对象形态时同样进入挑战局', () => {
+    const code = encodeBuiltinChallengeCode(0, 30);
+    assert.ok(code);
+    // 真机 `wx.getLaunchOptionsSync().query` 通常是对象而不是字符串。
+    const { app } = createApp({ launchQuery: { challenge: code } });
+    assert.equal(app.currentChallengeInfo.active, true);
+    assert.equal(app.currentChallengeInfo.referenceTimeSec, 30);
+    app.stop();
+  });
+
+  it('onShow 带回对象形态 query 时同样进入挑战局', () => {
+    const code = encodeBuiltinChallengeCode(2, 12.5);
+    assert.ok(code);
+    const { app, wx } = createApp();
+    assert.equal(app.currentChallengeInfo.active, false);
+    wx.emitShow({ challenge: code });
+    assert.equal(app.currentChallengeInfo.active, true);
+    assert.equal(app.currentChallengeInfo.referenceTimeSec, 12.5);
+    app.stop();
+  });
+
+  it('对象形态 query 用短参数名 c 也能识别', () => {
+    const code = encodeBuiltinChallengeCode(1, 8);
+    assert.ok(code);
+    const { app } = createApp({ launchQuery: { c: code } });
+    assert.equal(app.currentChallengeInfo.active, true);
+    app.stop();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 普通关主动发起挑战                                                */
+  /* ---------------------------------------------------------------- */
+
+  it('普通关通关后可「生成挑战码」，分享卡片带 challenge query', async () => {
+    const { app, wx } = createApp();
+
+    // 发球进入 PLAYING。
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+    assert.equal(app.currentEngine.currentPhase, 'PLAYING');
+
+    clearAllBricks(app);
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentEngine.currentPhase, 'WON');
+    assert.equal(app.currentModalTitle, '通关！');
+
+    // 结算弹窗第 1 个动作 = 生成挑战码（普通关也能主动发起第一条挑战）。
+    const layout = app.currentLayout;
+    const actionX = Math.round((layout.width - 428) / 2) + 214;
+    const actionY = 340 + 160 + 38;
+    assert.equal(app.hitTest(actionX, actionY), 'modal.action.0');
+    const client = toClient(actionX, actionY);
+    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+    await flushAsync();
+
+    assert.equal(wx.shared.length, 1);
+    assert.ok((wx.shared[0]?.title ?? '').includes('碎砖大裂变'));
+    assert.ok((wx.shared[0]?.query ?? '').startsWith('challenge='));
+    assert.equal(app.currentModalTitle, '战绩已生成');
+    app.stop();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Step 3 选关 + 旋转靶心整层重建                                    */
+  /* ---------------------------------------------------------------- */
+
+  it('暂停面板与选关面板都支持 Step 3 挑战关', () => {
+    const { app } = createApp();
+    app.loadStep3Level(1);
+    assert.equal(app.currentEngine.levelId.includes('step3'), true);
+
+    // 点 HUD 暂停按钮打开暂停面板：标题里的关卡名应是 Step 3 关名，而不是「第 1 关」。
+    const pause = hudCenter(app, 'hud.pause');
+    let client = toClient(pause.x, pause.y);
+    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+    assert.equal(app.currentModalTitle, '已暂停');
+
+    // 暂停面板第 2 个动作 = 选关。
+    const layout = app.currentLayout;
+    const actionX = Math.round((layout.width - 428) / 2) + 214;
+    const levelsY = 340 + 160 + 1 * (76 + 24) + 38;
+    client = toClient(actionX, levelsY);
+    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+    assert.equal(app.currentModalTitle, '选关');
+    app.stop();
+  });
+
+  it('旋转靶心关卡会触发砖层整层重建', () => {
+    const { app } = createApp();
+    // 2 号 Step 3 关 = 旋转靶心（rotationSpeedDegPerSec = 18）。
+    app.loadStep3Level(2);
+
+    const before = app.debugCounters.brickLayerRebuilds;
+    // 发球后推进 5 秒：18°/秒 → 累计 90° → 砖阵重排 → 必须整层重建。
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+    for (let i = 0; i < 300; i += 1) {
+      app.stepFrame(1 / 60);
+      if (app.currentEngine.currentPhase === 'LOST') app.currentEngine.revive(3);
+    }
+    assert.ok(
+      app.debugCounters.brickLayerRebuilds > before,
+      '旋转靶心关卡应触发砖层整层重建',
+    );
     app.stop();
   });
 });

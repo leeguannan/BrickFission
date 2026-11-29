@@ -1218,7 +1218,8 @@ export class GameEngine implements PhysicsWorld {
     if (this.bossPhase !== prevPhase) {
       this.emit({ type: 'BOSS_PHASE_CHANGED', phase: this.bossPhase });
     }
-    if (destroyed) {
+    if (destroyed && this.currentBossHp() <= 0) {
+      // 多格 Boss：只有**所有本体砖**都被打掉才判定为击败。
       this.bossActive = false;
       this.bossSnapshotCache = null;
       this.emit({ type: 'BOSS_DEFEATED' });

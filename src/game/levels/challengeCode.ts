@@ -441,26 +441,76 @@ export function customPayloadToRuntimeConfig(
 }
 
 /**
+ * 查询串解码（容错版）。
+ *
+ * 刻意**不使用全局 `URLSearchParams`**：部分微信基础库没有这个全局对象，
+ * 直接 `new URLSearchParams()` 会抛异常并让挑战码静默失效。
+ */
+function decodeQueryComponent(value: string): string {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, ' '));
+  } catch {
+    // 非法百分号转义：原样返回，不抛异常。
+    return value;
+  }
+}
+
+/**
+ * 手写 query 串解析（纯 TS，无宿主 API 依赖）。
+ *
+ * 容忍：`?a=1&b=2` / `a=1&b=2` / 带 `#hash` 后缀 / 无 `=` 的裸 key。
+ */
+function parseQueryPairs(source: string): Map<string, string> {
+  const pairs = new Map<string, string>();
+  let text = source.trim();
+  const mark = text.indexOf('?');
+  if (mark >= 0) text = text.slice(mark + 1);
+  const hash = text.indexOf('#');
+  if (hash >= 0) text = text.slice(0, hash);
+  if (!text) return pairs;
+  for (const part of text.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    const rawValue = eq >= 0 ? part.slice(eq + 1) : '';
+    const key = decodeQueryComponent(rawKey);
+    if (!key || pairs.has(key)) continue;
+    pairs.set(key, decodeQueryComponent(rawValue));
+  }
+  return pairs;
+}
+
+/**
  * 从 URL 查询串 / 微信 `query` 里提取挑战码。
  *
- * 兼容两种写法：
- *   - `?challenge=<code>`
- *   - `?c=<code>`
+ * 兼容三种写法：
+ *   - `?challenge=<code>`（Web 端 URL）
+ *   - `?c=<code>`（短参数名）
+ *   - `{ challenge: '<code>' }`（微信真机 `wx.onShow` / `wx.getLaunchOptionsSync`
+ *     返回的 `query` 通常是**对象**而不是字符串）
+ *
+ * 全程手写解析，**不依赖 `URLSearchParams`**（微信基础库可能没有该全局）。
  */
-export function extractChallengeCode(query: string | null | undefined): string | null {
+export function extractChallengeCode(
+  query: string | Record<string, unknown> | null | undefined,
+): string | null {
   if (!query) return null;
-  const trimmed = query.trim();
-  if (!trimmed) return null;
-  const withMark = trimmed.includes('?') ? trimmed : `?${trimmed}`;
-  let params: URLSearchParams;
-  try {
-    params = new URLSearchParams(withMark);
-  } catch {
-    return null;
+
+  let candidate: string | null = null;
+  if (typeof query === 'string') {
+    const trimmed = query.trim();
+    if (!trimmed) return null;
+    const pairs = parseQueryPairs(trimmed);
+    candidate = pairs.get('challenge') ?? pairs.get('c') ?? null;
+  } else if (typeof query === 'object') {
+    const long = query['challenge'];
+    const short = query['c'];
+    candidate =
+      typeof long === 'string' ? long : typeof short === 'string' ? short : null;
   }
-  const code = params.get('challenge') ?? params.get('c');
-  if (!code) return null;
-  const value = code.trim();
+  if (!candidate) return null;
+
+  const value = candidate.trim();
   if (value.length < CHALLENGE_CODE_MIN_LENGTH || value.length > CHALLENGE_CODE_MAX_LENGTH) {
     return null;
   }

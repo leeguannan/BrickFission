@@ -16,6 +16,7 @@ import {
 } from '../WechatAdapter.stub.js';
 import type {
   WechatApi,
+  WechatLaunchQuery,
   WechatRewardedVideoAd,
   WechatWindowInfo,
 } from '../WechatAdapter.stub.js';
@@ -30,19 +31,19 @@ interface FakeAdState {
 
 /** 构造微信宿主替身。 */
 function createFakeApi(
-  options: { isEnded?: boolean; launchQuery?: string } = {},
+  options: { isEnded?: boolean; launchQuery?: string | Record<string, string> } = {},
 ): {
   api: WechatApi;
   storage: Map<string, unknown>;
   adState: FakeAdState;
   shared: Array<{ title: string; query?: string }>;
   lifecycle: Array<() => void>;
-  showCallbacks: Array<(res: { scene?: number; query?: string }) => void>;
+  showCallbacks: Array<(res: { scene?: number; query?: WechatLaunchQuery }) => void>;
 } {
   const storage = new Map<string, unknown>();
   const shared: Array<{ title: string; query?: string }> = [];
   const lifecycle: Array<() => void> = [];
-  const showCallbacks: Array<(res: { scene?: number; query?: string }) => void> = [];
+  const showCallbacks: Array<(res: { scene?: number; query?: WechatLaunchQuery }) => void> = [];
   const adState: FakeAdState = {
     ad: null as unknown as WechatRewardedVideoAd,
     created: 0,
@@ -255,6 +256,58 @@ describe('platform / WechatAdapter 挑战码 query 透传（Milestone 8 / Step 4
     const queries: string[] = [];
     adapter.onShowQuery((query) => queries.push(query));
     showCallbacks[0]?.({ scene: 1001 });
+    assert.deepEqual(queries, []);
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 真机 query 通常是对象形态                                        */
+  /* ---------------------------------------------------------------- */
+
+  it('冷启动 query 为对象时规整为查询串', () => {
+    const { api } = createFakeApi({ launchQuery: { challenge: 'ABC' } });
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.getLaunchQuery(), 'challenge=ABC');
+  });
+
+  it('冷启动 query 为多字段对象时全部保留', () => {
+    const { api } = createFakeApi({
+      launchQuery: { challenge: 'ABC', from: 'friend' },
+    });
+    const adapter = new WechatAdapter({ api });
+    const query = adapter.getLaunchQuery();
+    assert.ok(query);
+    assert.ok(query.includes('challenge=ABC'));
+    assert.ok(query.includes('from=friend'));
+  });
+
+  it('onShow 带回对象 query 时订阅者收到规整后的查询串', () => {
+    const { api, showCallbacks } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const queries: string[] = [];
+    adapter.onShowQuery((query) => queries.push(query));
+    showCallbacks[0]?.({ scene: 1007, query: { challenge: 'XYZ' } });
+    assert.deepEqual(queries, ['challenge=XYZ']);
+  });
+
+  it('对象 query 里没有挑战码字段时仍然透传（由上层判定是否挑战局）', () => {
+    const { api, showCallbacks } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const queries: string[] = [];
+    adapter.onShowQuery((query) => queries.push(query));
+    showCallbacks[0]?.({ scene: 1007, query: { from: 'friend' } });
+    // 适配器只负责透传；「是否含挑战码」由 challengeCode.extractChallengeCode 判定。
+    assert.deepEqual(queries, ['from=friend']);
+  });
+
+  it('对象 query 字段值非字符串时被忽略', () => {
+    const { api, showCallbacks } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const queries: string[] = [];
+    adapter.onShowQuery((query) => queries.push(query));
+    showCallbacks[0]?.({
+      scene: 1007,
+      query: { challenge: 42 } as unknown as WechatLaunchQuery,
+    });
     assert.deepEqual(queries, []);
   });
 });

@@ -84,7 +84,7 @@ import {
   type WechatCanvas,
   type WechatMenuButtonRect,
 } from '../game/platform/WechatAdapter.stub.js';
-import { Canvas2DRenderer } from '../game/render/Canvas2DRenderer.js';
+import { Canvas2DRenderer, type RendererDebugCounters } from '../game/render/Canvas2DRenderer.js';
 import {
   CanvasHudRenderer,
   type CanvasHudModel,
@@ -439,7 +439,9 @@ export class WechatGameApp {
     const data: RenderContextData = {
       engineState: s,
       dirtyBricks: this.dirtyBricks,
-      fullRebuildBricks: false,
+      // Step 3「旋转靶心」会把整块砖阵重新排布，脏砖增量重绘不够用，
+      // 必须按引擎的「砖阵布局已变」标记整层重建（与 Web 端保持一致）。
+      fullRebuildBricks: e.consumeBrickLayoutDirty(),
     };
     this.renderer.render(data, dt);
 
@@ -839,10 +841,9 @@ export class WechatGameApp {
 
   /** 暂停弹窗（含「选关」入口）。 */
   private openPauseModal(): void {
-    const level = getBuiltinLevel(this.levelIndex);
     this.showModal(
       '已暂停',
-      `第 ${this.levelIndex + 1} 关 · ${level.name}`,
+      `第 ${this.levelIndex + 1} 关 · ${this.currentLevelName()}`,
       [
         { id: 'resume', label: '继续游戏', primary: true },
         { id: 'levels', label: '选关' },
@@ -861,12 +862,11 @@ export class WechatGameApp {
 
   /** 选关弹窗（上一关 / 下一关 / 返回）。 */
   private openLevelSelectModal(): void {
-    const level = getBuiltinLevel(this.levelIndex);
     const hasPrev = this.levelIndex > 0;
-    const hasNext = this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
+    const hasNext = this.levelIndex + 1 < this.totalLevelCount();
     this.showModal(
       '选关',
-      `当前：第 ${this.levelIndex + 1} 关 · ${level.name}（已解锁 ${this.save.unlockedLevel} 关）`,
+      `当前：第 ${this.levelIndex + 1} 关 · ${this.currentLevelName()}（已解锁 ${this.save.unlockedLevel} 关）`,
       [
         { id: 'prev', label: '上一关' },
         { id: 'next', label: '下一关' },
@@ -886,9 +886,23 @@ export class WechatGameApp {
     );
   }
 
+  /** 可选关卡总数（20 关内置 + Step 3 挑战关）。 */
+  private totalLevelCount(): number {
+    return BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+  }
+
+  /** 当前关卡显示名（挑战局 / Step 3 挑战关 / 内置关）。 */
+  private currentLevelName(): string {
+    if (this.challengeSession) return '好友挑战关';
+    if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
+      return STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? 'Step 3 挑战关';
+    }
+    return getBuiltinLevel(this.levelIndex).name;
+  }
+
   /** 通关结算弹窗（含金币翻倍激励）。 */
   private showWinModal(elapsedSec: number, baseCoins: number, doubled: boolean): void {
-    const hasNext = this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
+    const hasNext = this.levelIndex + 1 < this.totalLevelCount();
     const baseBody = doubled
       ? `基础奖励 ${baseCoins} 金币已翻倍，额外到账 ${baseCoins} 金币（当前 ${this.save.coins} 金币）`
       : `用时 ${elapsedSec.toFixed(1)} 秒 · 获得 ${baseCoins} 金币`;
@@ -899,17 +913,24 @@ export class WechatGameApp {
       // 挑战局：首要动作是「分享战绩」，把成绩变成新的挑战码发给好友。
       actions.push({ id: 'share', label: '分享战绩', primary: true });
       handlers.push(() => this.shareChallengeResult(elapsedSec));
+    } else {
+      // 普通关 / Step 3 / Studio 自定义关：主动发起第一条挑战的入口。
+      actions.push({ id: 'challenge', label: '生成挑战码', primary: true });
+      handlers.push(() => this.shareChallengeResult(elapsedSec));
     }
     if (!doubled) {
-      actions.push({ id: 'double', label: '金币翻倍（观看激励）', primary: !outcome });
+      actions.push({ id: 'double', label: '金币翻倍（观看激励）' });
       handlers.push(() => void this.watchDoubleCoins(baseCoins));
     }
-    actions.push({ id: 'restart', label: '重开本关' });
-    handlers.push(() => {
-      this.closeModal();
-      this.restartLevel();
-    });
-    if (hasNext && !outcome) {
+    if (outcome || !hasNext) {
+      // 挑战局不显示「下一关」；普通局有下一关时优先给「下一关」，
+      // 「重开本关」在暂停面板里仍可触达。
+      actions.push({ id: 'restart', label: '重开本关' });
+      handlers.push(() => {
+        this.closeModal();
+        this.restartLevel();
+      });
+    } else {
       actions.push({ id: 'next', label: '下一关' });
       handlers.push(() => {
         this.closeModal();
@@ -1197,7 +1218,7 @@ export class WechatGameApp {
 
   /** 切换关卡（未解锁则忽略）。 */
   private switchLevel(index: number): void {
-    const total = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+    const total = this.totalLevelCount();
     const safe = Math.max(0, Math.min(total - 1, index));
     // Step 3 演示关是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
     if (safe >= BUILTIN_LEVEL_COUNT) {
@@ -1317,11 +1338,7 @@ export class WechatGameApp {
     return {
       phase: this.engine.currentPhase,
       levelNo: this.levelIndex + 1,
-      levelName: this.challengeSession
-        ? '好友挑战关'
-        : this.levelIndex >= BUILTIN_LEVEL_COUNT
-          ? (STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? 'Step 3')
-          : getBuiltinLevel(this.levelIndex).name,
+      levelName: this.currentLevelName(),
       remainingBreakable: this.engine.remainingBreakable,
       totalBreakable: this.engine.grid.totalBreakable,
       coins: this.save.coins,
@@ -1434,6 +1451,16 @@ export class WechatGameApp {
   /** 当前命中的 HUD 布局（供测试断言）。 */
   get currentLayout(): HudLayout {
     return this.layout;
+  }
+
+  /**
+   * 渲染层调试计数器（只读，供测试与调试）。
+   *
+   * 微信端没有 DOM 探针，这里暴露同一份计数器，
+   * 便于验证「旋转靶心」会触发砖层整层重建（`brickLayerRebuilds`）。
+   */
+  get debugCounters(): Readonly<RendererDebugCounters> {
+    return this.renderer.getDebugCounters();
   }
 
   /**

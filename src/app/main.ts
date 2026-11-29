@@ -630,6 +630,14 @@ class GameApp {
         primary: true,
         onClick: () => this.shareChallengeResult(elapsedSec),
       });
+    } else {
+      // 普通关 / Step 3 / Studio 自定义关：提供「主动发起第一条挑战」的入口，
+      // 玩家不必先收到别人的链接才能开挑战。
+      actions.push({
+        label: '生成挑战码',
+        primary: true,
+        onClick: () => this.shareChallengeResult(elapsedSec),
+      });
     }
     if (!doubled) {
       actions.push({ label: '金币翻倍（观看激励）', onClick: () => void this.watchDoubleCoins(baseCoins) });
@@ -638,7 +646,6 @@ class GameApp {
     if (hasNext) {
       actions.push({
         label: '下一关',
-        primary: true,
         onClick: () => this.switchLevel(this.levelIndex + 1),
       });
     }
@@ -876,14 +883,31 @@ class GameApp {
     this.afterLevelReload();
   }
 
-  /** 当前关卡的可转发分享码（带我的用时；无成绩时为 null）。 */
+  /**
+   * 当前关卡的可转发分享码（带我的用时；无成绩时为 null）。
+   *
+   * 三种来源都要能出码，否则玩家在普通关 / Step 3 关 / Studio 试玩里
+   * 就没法「主动发起第一条挑战」：
+   *   - 挑战局 → 复用挑战关卡（内置关只带序号，自定义关带网格）；
+   *   - Studio 自定义关 → 带整张网格（对方本地没有这张图）；
+   *   - 内置关 / Step 3 关 → 内置关只带关卡序号，Step 3 关带网格。
+   */
   private currentShareCode(elapsedSec: number | null): string | null {
-    const config = this.customConfig;
-    if (!config) return null;
-    const builtinIndex =
-      this.challengeSession?.builtinLevelIndex ??
-      (!this.playingCustom && this.levelIndex < BUILTIN_LEVEL_COUNT ? this.levelIndex : null);
-    return buildShareCode(config, builtinIndex, elapsedSec);
+    const session = this.challengeSession;
+    if (session) {
+      return buildShareCode(session.config, session.builtinLevelIndex, elapsedSec);
+    }
+    if (this.playingCustom && this.customConfig) {
+      return buildShareCode(this.customConfig, null, elapsedSec);
+    }
+    if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
+      return buildShareCode(
+        getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT),
+        null,
+        elapsedSec,
+      );
+    }
+    return buildShareCode(getBuiltinRuntimeConfig(this.levelIndex), this.levelIndex, elapsedSec);
   }
 
   /** 当前关卡的显示名（挑战局优先）。 */

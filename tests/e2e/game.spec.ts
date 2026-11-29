@@ -455,4 +455,36 @@ test.describe('碎砖大裂变 · 端到端', () => {
 
     expect(errors).toEqual([]);
   });
+
+  test('9. 主动发起挑战：普通关通关后可直接生成挑战码并转发', async ({ page }) => {
+    const errors = await boot(page);
+
+    // 9.1 只留一块砖 → 打通普通第 1 关（不是好友挑战局）
+    await page.evaluate(() => window.__BF_TEST__?.leaveOneBrick());
+    const leftover = await readState(page);
+    expect(leftover.remainingBreakable).toBe(1);
+    expect(leftover.challenge.active).toBe(false);
+    const target = leftover.aimTarget!;
+    await pressAt(page, target.x, target.y);
+    await dragTo(page, target.x, target.y);
+    await release(page);
+    await page.waitForFunction(() => window.__BF_TEST__?.state().phase === 'WON', undefined, {
+      timeout: 60_000,
+    });
+
+    // 9.2 结算窗提供「生成挑战码」入口（无需先收到别人链接）
+    await expect(page.locator('#modal-title')).toHaveText(/通关/);
+    await page.getByRole('button', { name: '生成挑战码' }).click();
+
+    // 9.3 展示可复制的挑战码，且指向内置第 1 关
+    await expect(page.locator('#modal-title')).toHaveText(/战绩已生成/);
+    await expect(page.locator('#modal-body')).toContainText('challenge=');
+    const state = await readState(page);
+    expect(state.challenge.shareCode).toBeTruthy();
+    const reopened = decodeChallengeCode(state.challenge.shareCode!);
+    expect(reopened?.kind).toBe('BUILTIN');
+    expect(reopened?.levelIndex).toBe(0);
+
+    expect(errors).toEqual([]);
+  });
 });

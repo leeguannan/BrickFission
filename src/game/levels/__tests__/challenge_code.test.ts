@@ -313,6 +313,37 @@ test('challengeCode: 查询串为空或无挑战码时返回 null', () => {
   assert.equal(extractChallengeCode('?challenge='), null);
 });
 
+test('challengeCode: 支持微信真机的对象形态 query', () => {
+  const code = encodeBuiltinChallengeCode(5, 60);
+  assert.ok(code);
+  // 真机 `wx.onShow(res).query` / `wx.getLaunchOptionsSync().query` 通常是对象。
+  assert.equal(extractChallengeCode({ challenge: code }), code);
+  assert.equal(extractChallengeCode({ c: code }), code);
+  assert.equal(extractChallengeCode({ challenge: code, from: 'friend' }), code);
+  assert.equal(extractChallengeCode({ c: code, from: 'friend' }), code);
+  // 对象里没有挑战码 → null。
+  assert.equal(extractChallengeCode({ from: 'friend' }), null);
+  assert.equal(extractChallengeCode({}), null);
+  // 值不是字符串 → null。
+  assert.equal(extractChallengeCode({ challenge: 123 }), null);
+});
+
+test('challengeCode: 手写解析不依赖 URLSearchParams 全局', () => {
+  const code = encodeBuiltinChallengeCode(3, 12.5);
+  assert.ok(code);
+  // 微信部分基础库没有 URLSearchParams 全局；此用例确保解析不依赖它。
+  const original = (globalThis as { URLSearchParams?: unknown }).URLSearchParams;
+  try {
+    delete (globalThis as { URLSearchParams?: unknown }).URLSearchParams;
+    assert.equal(extractChallengeCode(`?challenge=${code}`), code);
+    assert.equal(extractChallengeCode({ challenge: code }), code);
+  } finally {
+    if (original !== undefined) {
+      (globalThis as { URLSearchParams?: unknown }).URLSearchParams = original;
+    }
+  }
+});
+
 /* ------------------------------------------------------------------ */
 /* 短 ID                                                               */
 /* ------------------------------------------------------------------ */

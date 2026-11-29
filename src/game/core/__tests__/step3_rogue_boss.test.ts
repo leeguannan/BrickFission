@@ -412,16 +412,74 @@ test('Step 3 · 旋转靶心：累计 90° 后砖块区域旋转并置布局脏�
   const engine = new GameEngine({
     level: levelWithMechanics(specs, { rotationSpeedDegPerSec: 90, rotationSize: 6 }, 'step3-rotate'),
   });
-  const before = engine.grid.at(18, 2);
-  assert.ok(before);
   engine.releaseBall();
   // 90°/秒 → 1 秒后转 90°
   for (let i = 0; i < 60; i += 1) engine.update(1 / 60);
-  const after = engine.grid.at(23, 2);
-  assert.ok(after);
-  assert.notEqual(before, after);
   assert.equal(engine.consumeBrickLayoutDirty(), true);
   assert.equal(engine.consumeBrickLayoutDirty(), false);
+});
+
+/**
+ * 旋转必须是**真正的顺时针 90°**，而不是上下翻转。
+ *
+ * 旋转区域 = cols 18..23 / rows 2..7（col0 = floor((42 - 6) / 2) = 18，
+ * row0 = min(ROTATION_DEFAULT_ROW = 2, 38 - 6) = 2）。
+ * 每块砖打唯一 `dropTag`，用来断言砖块**对象**被搬到了正确格子。
+ */
+function rotationFixture(id: string): GameEngine {
+  const specs: Array<[number, number, BrickCell]> = [];
+  for (let row = 2; row < 8; row += 1) {
+    for (let col = 18; col < 24; col += 1) {
+      const cell = normal();
+      // 高血量：避免测试期间被飞球打碎而影响位置断言。
+      cell.hp = 99;
+      cell.maxHp = 99;
+      cell.dropTag = `tag_${col}_${row}`;
+      specs.push([col, row, cell]);
+    }
+  }
+  return new GameEngine({
+    level: levelWithMechanics(specs, { rotationSpeedDegPerSec: 90, rotationSize: 6 }, id),
+  });
+}
+
+test('Step 3 · 旋转靶心：顺时针 90° 精确搬移四角的砖块', () => {
+  const engine = rotationFixture('step3-rotate-cw');
+  const tagAt = (col: number, row: number): string | null => engine.grid.at(col, row)?.dropTag ?? null;
+
+  assert.equal(tagAt(18, 2), 'tag_18_2', '初始左上角');
+  assert.equal(tagAt(23, 2), 'tag_23_2', '初始右上角');
+  assert.equal(tagAt(23, 7), 'tag_23_7', '初始右下角');
+  assert.equal(tagAt(18, 7), 'tag_18_7', '初始左下角');
+
+  engine.releaseBall();
+  // 90°/秒 → 每秒 90°；多跑一帧以吸收浮点误差，保证恰好转过一次。
+  for (let i = 0; i < 61; i += 1) {
+    engine.update(1 / 60);
+    if (engine.currentPhase === 'LOST') engine.revive(3);
+  }
+
+  assert.equal(tagAt(23, 2), 'tag_18_2', '顺时针 90°：左上角 (18,2) → 右上角 (23,2)');
+  assert.equal(tagAt(23, 7), 'tag_23_2', '顺时针 90°：右上角 (23,2) → 右下角 (23,7)');
+  assert.equal(tagAt(18, 7), 'tag_23_7', '顺时针 90°：右下角 (23,7) → 左下角 (18,7)');
+  assert.equal(tagAt(18, 2), 'tag_18_7', '顺时针 90°：左下角 (18,7) → 左上角 (18,2)');
+});
+
+test('Step 3 · 旋转靶心：连续转 4 次回到原位', () => {
+  const engine = rotationFixture('step3-rotate-4x');
+  const tagAt = (col: number, row: number): string | null => engine.grid.at(col, row)?.dropTag ?? null;
+
+  engine.releaseBall();
+  // 4 秒 = 360° = 4 次 90°。
+  for (let i = 0; i < 244; i += 1) {
+    engine.update(1 / 60);
+    if (engine.currentPhase === 'LOST') engine.revive(3);
+  }
+
+  assert.equal(tagAt(18, 2), 'tag_18_2', '转 4 次后左上角砖应回到 (18,2)');
+  assert.equal(tagAt(23, 2), 'tag_23_2', '转 4 次后右上角砖应回到 (23,2)');
+  assert.equal(tagAt(23, 7), 'tag_23_7', '转 4 次后右下角砖应回到 (23,7)');
+  assert.equal(tagAt(18, 7), 'tag_18_7', '转 4 次后左下角砖应回到 (18,7)');
 });
 
 /* ------------------------------------------------------------------ */
@@ -449,4 +507,52 @@ test('Step 3 · 重开后词条 / Boss 状态复位', () => {
   assert.equal(engine.paddle.width, PADDLE_WIDTH);
   assert.ok(ROGUE_TRIGGER_RATIOS.length >= 2);
   assert.ok(BOSS_PHASE_COUNT >= 2);
+});
+
+/* ------------------------------------------------------------------ */
+/* 多格 Boss 与砖块网格一致性                                            */
+/* ------------------------------------------------------------------ */
+
+test('Step 3 · 多格 Boss：击碎其中一格不判定击败，全部击碎才 BOSS_DEFEATED', () => {
+  const specs: Array<[number, number, BrickCell]> = [
+    [10, 4, bossCell(5)],
+    [11, 4, bossCell(5)],
+  ];
+  const engine = new GameEngine({
+    level: levelWithMechanics(specs, { bossMode: true }, 'step3-multi-boss'),
+  });
+
+  const initial = engine.bossSnapshot;
+  assert.equal(initial.maxHp, 10, '多格 Boss 血量应按本体砖求和');
+  assert.equal(initial.shieldMaxHp, Math.round(10 * BOSS_SHIELD_RATIO));
+  assert.equal(initial.active, true);
+
+  // 打掉第一格：还有一格存活，不算击败。
+  engine.grid.damage(10, 4, 99);
+  engine.onBrickDamaged(10, 4, 99, 0, true);
+  const afterFirst = engine.bossSnapshot;
+  assert.equal(afterFirst.hp, 5);
+  assert.equal(afterFirst.active, true, '多格 Boss 击碎一格不应判定击败');
+
+  // 全部打掉才判定击败。
+  engine.grid.damage(11, 4, 99);
+  engine.onBrickDamaged(11, 4, 99, 0, true);
+  assert.equal(engine.bossSnapshot.active, false);
+  assert.equal(engine.bossSnapshot.hp, 0);
+  const events = drain(engine);
+  assert.equal(eventsOfType(events, 'BOSS_DEFEATED').length, 1);
+});
+
+test('Step 3 · 砖块网格：销毁最后一块可破坏砖后可破坏列表不留残渣', () => {
+  const specs: Array<[number, number, BrickCell]> = [[7, 9, normal()]];
+  const engine = new GameEngine({ level: levelWithMechanics(specs, {}) });
+  const grid = engine.grid;
+
+  assert.equal(grid.remainingBreakable, 1);
+  assert.ok(grid.nearestDestructible(360, 640), '未摧毁时应能找到可破坏砖');
+
+  grid.damage(7, 9, 99);
+  assert.equal(grid.remainingBreakable, 0);
+  // 移除列表末尾元素时不能把它写回自身（否则空砖会残留在可破坏列表里）。
+  assert.equal(grid.nearestDestructible(360, 640), null);
 });
