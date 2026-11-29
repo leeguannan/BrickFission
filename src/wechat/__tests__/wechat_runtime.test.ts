@@ -110,7 +110,13 @@ function createSourceNode(extra: Record<string, unknown> = {}): FakeSourceNode {
 }
 
 interface FakeAudioContext {
-  state: 'running' | 'suspended' | 'closed';
+  /**
+   * 音频上下文状态。
+   *
+   * `'interrupted'` 是 **iOS 17.5+ / 微信 WebAudio** 的非标准态：
+   * 来电或切后台后上下文被系统打断时就是它（不是标准的 `'suspended'`）。
+   */
+  state: 'running' | 'suspended' | 'interrupted' | 'closed';
   currentTime: number;
   sampleRate: number;
   destination: FakeNode;
@@ -124,6 +130,7 @@ interface FakeAudioContext {
   suspend(): Promise<void>;
   close(): Promise<void>;
   suspendCount: number;
+  resumeCount: number;
 }
 
 function createFakeAudioContext(): FakeAudioContext {
@@ -133,6 +140,7 @@ function createFakeAudioContext(): FakeAudioContext {
     sampleRate: 44100,
     destination: createNode(),
     suspendCount: 0,
+    resumeCount: 0,
     createGain: () => createNode({ gain: createParam(1) }),
     createBiquadFilter: () =>
       createNode({
@@ -163,6 +171,7 @@ function createFakeAudioContext(): FakeAudioContext {
     }),
     resume: () => {
       ctx.state = 'running';
+      ctx.resumeCount += 1;
       return Promise.resolve();
     },
     suspend: () => {
@@ -205,8 +214,16 @@ interface FakeWx {
   emitShow(query?: string | Record<string, string>): void;
   /** 模拟音频被打断（来电 / 其他 App 抢占）。 */
   emitAudioInterruption(): void;
+  /** 模拟音频打断结束（iOS 回前台）。 */
+  emitAudioInterruptionEnd(): void;
+  /** 模拟系统内存告警。 */
+  emitMemoryWarning(): void;
   /** 派发触摸事件。 */
   emitTouch(kind: 'start' | 'move' | 'end', x: number, y: number): void;
+  /** 派发「触摸被系统取消」事件。 */
+  emitTouchCancel(): void;
+  /** 宿主 `triggerGC` 被调用的次数。 */
+  readonly gcCount: number;
 }
 
 /** 伪宿主的可配置项（用于模拟不同机型）。 */
@@ -231,6 +248,25 @@ interface FakeWxOptions {
    * 两种都要能进挑战局。
    */
   launchQuery?: string | Record<string, string>;
+  /**
+   * 屏幕像素密度（默认 2）。
+   *
+   * 3× 机型用于验证微信端把 DPR 封顶到 2（避免填充率暴涨 2.25 倍导致发热）。
+   */
+  pixelRatio?: number;
+  /**
+   * 宿主**不提供** `getWindowInfo`（老基础库）。
+   *
+   * 此时只能走 `getSystemInfoSync` 回退路径。
+   */
+  omitWindowInfo?: boolean;
+  /**
+   * 宿主**不提供**任何新增的可选 API
+   * （`onTouchCancel` / `onMemoryWarning` / `triggerGC` / `onAudioInterruptionEnd`）。
+   *
+   * 用于验证老基础库下游戏仍能正常启动与运行（全部按「可缺失」容错）。
+   */
+  omitModernApis?: boolean;
 }
 
 function createFakeWx(options: FakeWxOptions = {}): FakeWx {
@@ -249,8 +285,12 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
   const touchMoveCbs: ((e: WechatTouchEvent) => void)[] = [];
   const touchEndCbs: ((e: WechatTouchEvent) => void)[] = [];
   const adCloseCbs: ((res: { isEnded: boolean }) => void)[] = [];
+  const touchCancelCbs: ((e?: WechatTouchEvent) => void)[] = [];
+  const memoryWarningCbs: ((res?: { level?: number }) => void)[] = [];
+  const interruptionEndCbs: (() => void)[] = [];
   let adIsEnded = true;
   let vibrateCount = 0;
+  let gcCount = 0;
 
   const ad = {
     load: () => Promise.resolve(),
@@ -271,12 +311,23 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
   };
 
   const api = {
-    getWindowInfo: () => ({
+    getWindowInfo: options.omitWindowInfo
+      ? undefined
+      : () => ({
+          windowWidth: width,
+          windowHeight: height,
+          screenWidth: width,
+          screenHeight: height,
+          pixelRatio: options.pixelRatio ?? 2,
+          safeArea: { top: safeAreaTop, bottom: height, left: 0, right: width },
+        }),
+    // 老基础库回退路径：没有 getWindowInfo 时只有这个（已废弃）API。
+    getSystemInfoSync: () => ({
       windowWidth: width,
       windowHeight: height,
       screenWidth: width,
       screenHeight: height,
-      pixelRatio: 2,
+      pixelRatio: options.pixelRatio ?? 2,
       safeArea: { top: safeAreaTop, bottom: height, left: 0, right: width },
     }),
     createCanvas: () => {
@@ -325,6 +376,30 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
       const i = interruptCbs.indexOf(cb);
       if (i >= 0) interruptCbs.splice(i, 1);
     },
+    // 以下为新增的可选 API（老基础库缺失时属性为 undefined）。
+    onAudioInterruptionEnd: options.omitModernApis
+      ? undefined
+      : (cb: () => void) => interruptionEndCbs.push(cb),
+    offAudioInterruptionEnd: options.omitModernApis
+      ? undefined
+      : (cb: () => void) => {
+          const i = interruptionEndCbs.indexOf(cb);
+          if (i >= 0) interruptionEndCbs.splice(i, 1);
+        },
+    onMemoryWarning: options.omitModernApis
+      ? undefined
+      : (cb: (res?: { level?: number }) => void) => memoryWarningCbs.push(cb),
+    offMemoryWarning: options.omitModernApis
+      ? undefined
+      : (cb: (res?: { level?: number }) => void) => {
+          const i = memoryWarningCbs.indexOf(cb);
+          if (i >= 0) memoryWarningCbs.splice(i, 1);
+        },
+    triggerGC: options.omitModernApis
+      ? undefined
+      : () => {
+          gcCount += 1;
+        },
   } as unknown as WechatApi;
 
   if (options.launchQuery !== undefined) {
@@ -341,6 +416,15 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     offTouchStart: () => undefined,
     offTouchMove: () => undefined,
     offTouchEnd: () => undefined,
+    onTouchCancel: options.omitModernApis
+      ? undefined
+      : (cb: (e?: WechatTouchEvent) => void) => touchCancelCbs.push(cb),
+    offTouchCancel: options.omitModernApis
+      ? undefined
+      : (cb: (e?: WechatTouchEvent) => void) => {
+          const i = touchCancelCbs.indexOf(cb);
+          if (i >= 0) touchCancelCbs.splice(i, 1);
+        },
   } as unknown as WechatTouchApi;
 
   const emitTouch = (kind: 'start' | 'move' | 'end', x: number, y: number): void => {
@@ -363,6 +447,9 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     get vibrateCount(): number {
       return vibrateCount;
     },
+    get gcCount(): number {
+      return gcCount;
+    },
     completeRewardedAd(isEnded: boolean): void {
       adIsEnded = isEnded;
       for (const cb of adCloseCbs.slice()) cb({ isEnded });
@@ -378,7 +465,17 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     emitAudioInterruption(): void {
       for (const cb of interruptCbs.slice()) cb();
     },
+    emitAudioInterruptionEnd(): void {
+      for (const cb of interruptionEndCbs.slice()) cb();
+    },
+    emitMemoryWarning(): void {
+      for (const cb of memoryWarningCbs.slice()) cb({ level: 10 });
+    },
     emitTouch,
+    emitTouchCancel(): void {
+      const event: WechatTouchEvent = { touches: [], changedTouches: [] };
+      for (const cb of touchCancelCbs.slice()) cb(event);
+    },
   };
 }
 
@@ -980,6 +1077,129 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     assert.ok(
       app.debugCounters.brickLayerRebuilds > before,
       '旋转靶心关卡应触发砖层整层重建',
+    );
+    app.stop();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 真机平台加固：DPR 封顶 / 触摸取消 / 内存告警 / 音频打断恢复      */
+  /* ---------------------------------------------------------------- */
+
+  it('3× 屏把 DPR 封顶到 2，避免填充率暴涨导致发热', () => {
+    const { app, wx } = createApp({ pixelRatio: 3 });
+    // 主画布像素尺寸 = 屏幕尺寸 × 封顶后的 DPR（3 → 2）。
+    const main = wx.canvases[0];
+    assert.ok(main);
+    assert.equal(main.width, Math.round(WINDOW_WIDTH * 2));
+    assert.equal(main.height, Math.round(WINDOW_HEIGHT * 2));
+    app.stop();
+  });
+
+  it('触摸被系统取消时复位拖动状态，不发球也不卡死', () => {
+    const { app, wx } = createApp();
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+
+    // 来电 / 系统手势条打断手势：宿主派发 touchCancel。
+    wx.emitTouchCancel();
+
+    // 取消不是「松手」：不应该发球。
+    assert.equal(app.currentEngine.currentPhase, 'READY_AIM');
+
+    // 拖动状态已复位：随后的 touchMove 不应再改变挡板目标。
+    const targetBefore = app.currentEngine.paddle.targetX;
+    const moved = toClient(360, 500);
+    app.onTouchMove({ touches: [{ clientX: moved.x, clientY: moved.y }] });
+    assert.equal(app.currentEngine.paddle.targetX, targetBefore);
+
+    // 复位后可以正常重新拖动并发球。
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+    assert.equal(app.currentEngine.currentPhase, 'PLAYING');
+    app.stop();
+  });
+
+  it('系统内存告警时主动触发一次 GC 并强制重画一帧', () => {
+    const { app, wx } = createApp();
+    const before = app.debugCounters.frameCount;
+    app.stepFrame(1 / 60);
+    const afterFrame = app.debugCounters.frameCount;
+    assert.equal(afterFrame > before, true);
+
+    wx.emitMemoryWarning();
+    assert.ok(wx.gcCount >= 1, '内存告警应触发宿主 GC');
+    app.stepFrame(1 / 60);
+    assert.ok(
+      app.debugCounters.frameCount > afterFrame,
+      '内存告警后必须补画一帧',
+    );
+    app.stop();
+  });
+
+  it('切关时也会主动触发一次 GC', () => {
+    const { app, wx } = createApp();
+    const before = wx.gcCount;
+    app.loadStep3Level(0);
+    assert.ok(wx.gcCount > before, '切关应触发宿主 GC');
+    app.stop();
+  });
+
+  it('iOS 音频打断结束后能把 interrupted 状态恢复到 running', async () => {
+    const { app, wx } = createApp();
+    // 首次触摸会触发音频解锁（创建上下文）。
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    await flushAsync();
+    assert.equal(wx.audio.state, 'running');
+
+    // 来电打断：iOS 上上下文状态是 'interrupted'（非标准态）。
+    wx.emitAudioInterruption();
+    wx.audio.state = 'interrupted';
+    assert.equal(app.currentEngine.currentPhase, 'READY_AIM');
+
+    // 打断结束：适配器广播 'show'，外壳重新 unlock → 上下文恢复 running。
+    wx.emitAudioInterruptionEnd();
+    await flushAsync();
+    assert.equal(wx.audio.state, 'running');
+    app.stop();
+  });
+
+  it('宿主缺失全部新增可选 API 时仍能正常启动与运行', () => {
+    const { app } = createApp({ omitModernApis: true, omitWindowInfo: true });
+    // 老基础库回退：只有 getSystemInfoSync，指标仍应可用。
+    assert.equal(app.currentLayout.width, 720);
+    for (let i = 0; i < 120; i += 1) {
+      app.stepFrame(1 / 60);
+    }
+    assert.equal(app.currentEngine.currentPhase, 'READY_AIM');
+    app.stop();
+  });
+
+  it('静止帧跳过重绘与全屏 blit，画面变化后立即恢复绘制', () => {
+    const { app } = createApp();
+    // 第一帧必然绘制。
+    app.stepFrame(1 / 60);
+    const afterFirst = app.debugCounters.frameCount;
+
+    // 静止态（READY_AIM 且无输入）连续 30 帧不应再绘制。
+    for (let i = 0; i < 30; i += 1) {
+      app.stepFrame(1 / 60);
+    }
+    assert.equal(
+      app.debugCounters.frameCount,
+      afterFirst,
+      '静止帧应跳过渲染（省下每帧全屏 blit）',
+    );
+
+    // 拖动瞄准 → 画面变化 → 立即恢复绘制。
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    const moved = toClient(180, 520);
+    app.onTouchMove({ touches: [{ clientX: moved.x, clientY: moved.y }] });
+    app.stepFrame(1 / 60);
+    assert.ok(
+      app.debugCounters.frameCount > afterFirst,
+      '画面变化后必须恢复绘制',
     );
     app.stop();
   });

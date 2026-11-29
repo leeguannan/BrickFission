@@ -47,7 +47,7 @@ export class WebAudioEngine implements IAudioEngine {
 
   async unlock(): Promise<void> {
     if (this.ctx) {
-      if (this.ctx.state === 'suspended' && !this.background) {
+      if (this.isResumable(this.ctx) && !this.background) {
         try {
           await this.ctx.resume();
         } catch {
@@ -68,7 +68,7 @@ export class WebAudioEngine implements IAudioEngine {
       limiter.setPaused(this.paused);
       this.bgm.setIntensity(this.lastActiveBalls, this.lastSpeed);
       this.bgm.start();
-      if (ctx.state === 'suspended') {
+      if (this.isResumable(ctx)) {
         try {
           await ctx.resume();
         } catch {
@@ -99,16 +99,32 @@ export class WebAudioEngine implements IAudioEngine {
     const ctx = this.ctx;
     if (!ctx) return;
     if (hidden) {
-      if (ctx.state === 'running') {
+      if (ctx.state !== 'closed') {
         void ctx.suspend().catch(() => {
           /* 忽略挂起失败 */
         });
       }
-    } else if (ctx.state === 'suspended') {
+    } else if (this.isResumable(ctx)) {
       void ctx.resume().catch(() => {
         /* 忽略恢复失败 */
       });
     }
+  }
+
+  /**
+   * 音频上下文当前是否需要（重新）恢复。
+   *
+   * 标准 WebAudio 只有 `'running' | 'suspended' | 'closed'` 三态，但
+   * **iOS 17.5+ / 微信 WebAudio** 在来电打断、切前后台或锁屏后会把状态
+   * 置为 `'interrupted'`（非标准态）。若只判断 `=== 'suspended'`，
+   * 打断结束后上下文永远不会被 `resume()`，表现为「回到前台后一直静音」。
+   *
+   * 因此判定口径放宽为：**既不是 running 也不是 closed 就需要恢复**，
+   * 兼容标准三态与 iOS 的 `'interrupted'`。
+   */
+  private isResumable(ctx: AudioContext): boolean {
+    const state = ctx.state as string;
+    return state !== 'running' && state !== 'closed';
   }
 
   setIntensity(activeBalls: number, speedMultiplier: 1 | 2 | 3): void {

@@ -399,3 +399,55 @@ dist-wechat/
 - 单测 **384 例全绿**（新增 17 例）；E2E **9 条全绿**（新增「主动发起挑战」链路）。
 - `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线逐帧一致。
 - `npm run build:wechat`：`dist-wechat/game.js` **172.63KB**，6 条禁用串零命中，`URLSearchParams` 命中 0。
+
+---
+
+## 12. 微信真机平台优化轮落地记录（2026-11-29）
+
+本轮对照《微信小游戏适配与性能优化》手册的「内存管理 / 音视频 / 功耗 / 版本更新」四类建议，对微信端运行时做平台级加固。**所有新增宿主能力一律按可选 API 接入**：老基础库与测试伪宿主缺失时静默降级，不影响 Web 端、不影响既有 20 关回归基线。
+
+### 12.1 音视频：iOS 音频恢复与打断监听
+
+- **`AudioContext.state` 的非标准态**：iOS 17.5+ 与微信 WebAudio 在来电、音频焦点丢失、打断后会把状态置为 `'interrupted'`（非 WebAudio 标准态）。原实现只判 `'suspended'`，于是**回前台后永远不会 `resume()`**，表现为「切回来一直静音」。`src/game/audio/WebAudioEngine.ts` 新增 `isResumable(ctx)`：口径放宽为「既非 `running` 也非 `closed` 即需恢复」，`unlock()` 与 `setBackground(false)` 统一走该判定。
+- **打断结束回调**：适配器新增可选 `onAudioInterruptionEnd` / `offAudioInterruptionEnd`，回调时广播生命周期 `'show'`（**物理仍保持暂停**，何时恢复由外壳决定）；`dispose()` 补齐反注册，避免宿主侧回调泄漏。
+
+### 12.2 功耗：DPR 封顶与静止帧跳帧
+
+- **DPR 封顶 2×**：3× 屏按 3 倍渲染会让填充率涨到 2× 屏的 2.25 倍（真机发热与掉帧主因）。`Canvas2DRenderer` 的 `MAX_DPR` 由模块私有改为导出常量，微信端构造与 `start()` 两处统一 `Math.min(MAX_DPR, metrics.dpr)`。
+- **静止帧跳帧**：`src/wechat/main.ts` 新增 `renderFrameIfNeeded()` + `isStaticScene()`，在 `READY_AIM` / `PAUSED` / `ROGUE_CHOICE` 且无弹窗、无活跃粒子、无震屏余量、瞄准角未变、挡板不再滑动时**跳过呈现**（省一次全屏 `clearRect + drawImage` 缩放 blit）。从「动」到「静」会补画最后一帧，从「静」到「动」立即恢复绘制。
+- **渲染层契约零破坏**：离屏砖层缓存、脏砖增量重绘与全部调试计数（`frameCount` / `brickLayerBlits` / `dirtyCellRepaints` / `brickLayerRebuilds` / `mainThreadArcCalls`）保持不变；本轮只**新增** `getActiveParticleCount()` / `hasActiveShake()` 两个只读 getter 供跳帧判定使用。
+
+### 12.3 内存与生命周期
+
+- **触摸取消**：`WechatTouchApi` 新增可选 `onTouchCancel` / `offTouchCancel`；来电、系统手势条、消息横幅取消触摸时只复位 `dragging = false`（**不发球**），避免后续移动不再控板的卡死。
+- **窗口信息回退**：`wx.getWindowInfo` 改为可选，新增 `getSystemInfoSync` 回退；两者皆缺时返回保守默认值 `{ 375×667, dpr 1, 安全区 0 }` 且不抛异常。
+- **内存告警 → GC**：新增可选 `onMemoryWarning` / `offMemoryWarning` / `triggerGC`；告警时先触发宿主 GC 再通知订阅者，微信外壳收到后执行 `releaseMemory()`（触发 GC + 清空脏砖 + 释放瞄准快照 + 强制补画一帧）；**切关时也会主动触发一次 GC**。
+- **版本更新**：新增可选 `getUpdateManager()`，在 `onUpdateReady` 时调用 `applyUpdate()`（`onUpdateFailed` 忽略）。
+
+### 12.4 与 §2 合规红线的对照
+
+| 红线 | 本轮状态 |
+| :--- | :--- |
+| 主包 < 4MB、核心 JS 150~300KB | ✅ `dist-wechat/game.js` 实测 **175.37KB**（179583 字节） |
+| 产物禁 `document.` / `window.` / `HTMLCanvasElement` / `localStorage` / `eval(` / `new Function(` | ✅ 6 条禁用串全部未命中 |
+| 切后台自动 PAUSED + 音频挂起 | ✅ 保持；新增打断结束监听补上恢复路径 |
+| 顶部避开右上角胶囊 | ✅ 保持（CP1 的真实胶囊坐标映射） |
+| 底部 Banner 预留与挡板操作线 | ✅ 保持 |
+| 真机性能（发热 / 内存 / 更新） | ✅ 本轮补齐 DPR 封顶、静止跳帧、内存告警 GC、更新自动应用 |
+
+### 12.5 已知限制（如实说明）
+
+1. **仍未做真机验证**：本轮证据仍是「Node 伪宿主 + Playwright E2E + 打包产物纯净度 + 体积守门」；`'interrupted'` 状态、DPR 封顶、`onTouchCancel`、`onMemoryWarning`、`getUpdateManager` 在真实机型上的行为需要真机复核（尤其 `'interrupted'` 是否是微信 WebAudio 的实际取值，不同基础库版本可能有差异，当前实现按「非 running 非 closed 即恢复」的宽松口径兼容）。
+2. **跳帧只省呈现，不省逻辑**：静止帧仍会推进引擎与事件队列（保持状态可判定），只跳过一次全屏缩放 blit。
+3. **更新自动应用的失败路径未上报**：`onUpdateFailed` 目前静默忽略，真机排障时建议接入日志。
+4. **内存告警只做 GC 提示，不做降级**：低内存时不会自动降画质或停特效（当前画面策略本身已是增量重绘）。
+
+### 12.6 本轮实测
+
+- 新增单测 **22 例**（audio 7 + wechat 7 + platform 8），总计 **406 例全绿**（修复前 384 例）。
+- E2E **9 条全绿**（微信端改动不影响 Web 端链路）。
+- `npm run lint` 零报错；`npm run bench` 199 球 / 3000 帧，平均 0.000ms、P95 0.000ms、最大 0.006ms、无 NaN。
+- `npm run test:bot` **17/20 通关、最低破砖率 70.2%（第 09 关）、无 NaN 无 LOST**，与 V1 基线一致。
+- `npm run build`：index.html 4.79KB（gzip 1.70KB）/ CSS 12.02KB（gzip 3.30KB）/ JS 189.26KB（gzip 56.30KB）。
+- `npm run build:wechat`：`dist-wechat/game.js` **175.37KB**，6 条禁用串零命中。
+- 内核纯净度：`src/game/core/` 禁用词命中 **0**。

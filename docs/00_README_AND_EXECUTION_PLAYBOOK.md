@@ -114,6 +114,7 @@ src/
 | CP2 | Step 3 轻肉鸽「三选一」词条（6 种纯物理词条）+ 像素 Boss（护盾 / 阶段 / 血条）+ 旋转靶心动态阵型 + 3 个 Step3 演示关 + Web/微信双端 UI | 见 §9 | 新增 **40 例**单测（总计 **326 例**）；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`npm run test:e2e` **7 条**全绿；`dist-wechat/game.js` **163.44KB** |
 | CP3 | Step 4 UGC 分享竞速闭环：`src/game/levels/challengeCode.ts` + `challengeSession.ts`（纯 TS 分享码编解码）、Web `?challenge=` 启动解析、微信 `onShow query` 冷/热启动解析、结算弹窗「挑战成功 / 刷新纪录 / 分享战绩」+ `shareAppMessage` 转发卡片 | 见 §10 | 新增 **41 例**单测（总计 **367 例**）；`npm run test:e2e` **8 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **171.60KB** |
 | 评审修复轮 | 微信真机 query 对象形态 + 去 `URLSearchParams`、微信端旋转靶心整层重建、`rotateRegion` 顺时针修正、多格 Boss 判定、可破坏列表末尾移除保护、主动发起挑战入口 | 见 §11 | 新增 **17 例**单测（总计 **384 例**）；`npm run test:e2e` **9 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **172.63KB**；产物内 `URLSearchParams` 命中 **0** |
+| 微信真机平台优化轮 | iOS 音频 `interrupted` 状态恢复 + 音频打断结束监听、微信端 DPR 封顶 2×、静止帧跳帧省一次全屏 blit、触摸取消复位、窗口信息 API 回退、内存告警触发 GC、更新管理器自动应用 | 见 §12 | 新增 **22 例**单测（总计 **406 例**）；`npm run test:e2e` **9 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **175.37KB** |
 
 ### 5.1 已知文档口径差（提交前如实标注）
 
@@ -135,22 +136,22 @@ src/
 | 命令 | 作用 | 当前结果 |
 | :--- | :--- | :--- |
 | `npm run lint` | `tsc -p tsconfig.core.json --noEmit && tsc --noEmit`（内核纯净 + 全量类型） | 零报错 |
-| `npm test` | `node:test` 单元测试（core / render / levels / platform / ai / studio / wechat） | 384 例全绿 |
+| `npm test` | `node:test` 单元测试（core / render / audio / levels / platform / ai / studio / wechat） | 406 例全绿 |
 | `npm run bench` | 满池物理压测（引擎球池上限 200 球） | 平均 0.007~0.011ms/帧 |
 | `npm run test:bot` | 20 关 AI 无头通关回归（`scripts/test-levels-playthrough.ts`） | **V1 拍板基线**：17/20 通关 + 无 NaN/不可恢复 LOST + 全关破砖率 ≥70% + 单关 ≤300s → 实测 **17/20**，最低破砖率 70.2%（第 09 关），**exit 0** |
 | `npm run test:bot:ci` | 同 `test:bot`（保留别名，CI 与本地同一门禁） | 同上 |
 | `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | 9 条链路全绿 |
 | `npm run test:all` | 上述六步串行执行（宽松档口径） | 全绿 |
 | `npm run test:ai` | 仅机器人 AI 单元测试（`src/game/ai/__tests__/`） | 15 例全绿 |
-| `npm run build` | Vite 生产构建 | 产物 JS 189.10KB（gzip 56.25KB），远低于 500KB 目标 |
-| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **172.63KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过，产物内 `URLSearchParams` 命中 0 |
+| `npm run build` | Vite 生产构建 | 产物 JS 189.26KB（gzip 56.30KB），远低于 500KB 目标 |
+| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **175.37KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过，产物内 `URLSearchParams` 命中 0 |
 
 ### 6.2 分层结构
 
-* **单元测试层**：`src/game/core/__tests__/`、`src/game/render/__tests__/`、`src/game/levels/__tests__/`、`src/game/platform/__tests__/`、`src/studio/__tests__/`、`src/wechat/__tests__/`，共 384 例。
+* **单元测试层**：`src/game/core/__tests__/`、`src/game/render/__tests__/`、`src/game/audio/__tests__/`、`src/game/levels/__tests__/`、`src/game/platform/__tests__/`、`src/studio/__tests__/`、`src/wechat/__tests__/`，共 406 例。
 * **AI 通关回归层**：`src/game/ai/BotBrain.ts` 是**纯逻辑**接球 AI（走廊检测 + 目标选取 + 偏转反解 + 多球接球贪心），与 `GameEngine` 共用同一套物理；`scripts/test-levels-playthrough.ts` 用它驱动 20 个内置关卡，断言无 NaN、无 LOST 提前失败、每关破砖进度达标。
 * **浏览器端到端层**：`playwright.config.ts` 自动拉起 Vite dev server（Chromium headless）；`tests/e2e/game.spec.ts` 覆盖启动健康度、输入链路、玩法链路、商业化链路、Level Studio、Step 2 状态探针、Step 3 三选一 / Boss、Step 4 好友挑战与「主动发起挑战」九条链路。
-* **微信运行时层**：`src/wechat/__tests__/wechat_runtime.test.ts` 在纯 Node 里构造完整 `globalThis.wx` 伪宿主（画布 2D 上下文 / 触摸 / windowInfo / storage / 激励视频 / WebAudioContext / 启动 query），直接驱动微信入口跑 300+ 帧，验证启动发球、拖动控板、触发技能、点击 HUD 暂停·商店·结算复活、切后台自动暂停并挂起音频、好友挑战冷/热启动（**字符串与对象两种 query 形态**）与战绩分享、普通关主动发起挑战、Step 3 选关与旋转靶心整层重建。
+* **微信运行时层**：`src/wechat/__tests__/wechat_runtime.test.ts` 在纯 Node 里构造完整 `globalThis.wx` 伪宿主（画布 2D 上下文 / 触摸 / windowInfo / storage / 激励视频 / WebAudioContext / 启动 query / 内存告警 / 更新管理器），直接驱动微信入口跑 300+ 帧，验证启动发球、拖动控板、触发技能、点击 HUD 暂停·商店·结算复活、切后台自动暂停并挂起音频、好友挑战冷/热启动（**字符串与对象两种 query 形态**）与战绩分享、普通关主动发起挑战、Step 3 选关与旋转靶心整层重建，以及本轮新增的 **DPR 封顶 / 触摸取消复位 / 内存告警触发 GC / iOS 打断恢复 / 静止帧跳帧**。
 * **CI 层**：`.github/workflows/ci.yml` 在 push/PR 上依次执行内核纯净度 grep、危险动态执行 grep、`lint`、`test`、`bench`、`test:bot`、安装 Chromium 后跑 `test:e2e`（失败上传截图与报告 Artifact）、`build` 并断言产物 JS < 500KB、`build:wechat` 并复核微信产物体积与禁用串。
 
 ### 6.3 E2E 测试探针（无作弊后门）
@@ -565,3 +566,50 @@ src/
 1. **「修复前后的行为差异」必须用单测钉死**：本轮把 `rotateRegion` 与 `removeDestructible` 两处修复**临时回退**后重跑单测，确认新增的两条用例分别失败（`旋转靶心：顺时针 90° 精确搬移四角的砖块`、`销毁最后一块可破坏砖后可破坏列表不留残渣`），再恢复修复 → 证明用例真的能捕获旧缺陷，而不是恒真断言。
 2. **旋转方向的断言要按「旧格 → 新格」写**：顺时针 90° 的映射是「旧 (r,c) → 新 (c, size-1-r)」，四角对应 (18,2)→(23,2)、(23,2)→(23,7)、(23,7)→(18,7)、(18,7)→(18,2)；第一次写反了目标格导致误判「实现有 bug」。
 3. **适配器只做透传，「是否挑战局」由上层判定**：`normalizeWechatQuery({ from: 'friend' })` 会得到 `'from=friend'` 并照常投递给订阅者，是否含挑战码交给 `extractChallengeCode()` 判断；对象字段值非字符串时直接忽略。
+
+---
+
+## 12. 微信真机平台优化轮交付说明（2026-11-29）
+
+### 12.1 交付内容
+
+本轮对照《微信小游戏适配与性能优化》手册的「内存管理 / 音视频 / 功耗 / 版本更新」四类建议，对微信端运行时做平台级加固；**全部新增宿主能力一律按可选 API 接入**，老基础库与测试伪宿主缺失时静默降级，不影响 Web 端与既有 20 关回归。
+
+| 编号 | 真机问题 | 修复位置与做法 |
+| :--- | :--- | :--- |
+| A-1 | iOS 17.5+ / 微信 WebAudio 被打断后 `AudioContext.state` 是**非标准态 `'interrupted'`**，原实现只判 `'suspended'` → 回前台后永久静音 | `src/game/audio/WebAudioEngine.ts`：新增 `isResumable(ctx)`，口径放宽为「既非 `running` 也非 `closed` 即需恢复」；`unlock()` 与 `setBackground(false)` 统一走该判定 |
+| A-2 | 缺少「音频打断结束」回调 → 打断恢复后没有恢复音量的时机点 | `src/game/platform/WechatAdapter.stub.ts`：新增可选 `onAudioInterruptionEnd` / `offAudioInterruptionEnd`，回调时广播生命周期 `'show'`（**物理仍保持暂停**，由外壳决定何时恢复）；`dispose()` 补齐反注册 |
+| B-1 | 3× 屏按 3 倍渲染，填充率是 2× 屏的 2.25 倍 → 真机发热与掉帧 | `src/game/render/Canvas2DRenderer.ts`：`MAX_DPR` 由模块私有改为导出常量；`src/wechat/main.ts` 构造与 `start()` 两处统一 `this.dpr = Math.min(MAX_DPR, metrics.dpr > 0 ? metrics.dpr : 1)` |
+| B-2 | 静止态（READY_AIM / PAUSED / ROGUE_CHOICE）每帧仍走一次全屏 `clearRect + drawImage` 缩放 blit → 无谓耗电 | `src/wechat/main.ts`：新增 `renderFrameIfNeeded()` + `isStaticScene()`，静止帧跳过呈现（**从动到静补画最后一帧、从静到动必重画**）；判定依据为阶段、弹窗/商店/三选一面板、活跃粒子数、震屏余量、瞄准角变化与挡板是否还在滑动 |
+| C-1 | 来电 / 系统手势条 / 消息横幅会取消触摸，未处理则 `dragging` 卡死、后续移动不再控板 | `src/wechat/main.ts`：`WechatTouchApi` 新增可选 `onTouchCancel` / `offTouchCancel`；回调只复位 `this.dragging = false`，**不发球** |
+| C-2 | 老基础库没有 `wx.getWindowInfo()` → 窗口信息取不到 | `src/game/platform/WechatAdapter.stub.ts`：`getWindowInfo` 改为可选，新增 `getSystemInfoSync` 回退；两者皆缺时返回保守默认值 `{ 375×667, dpr 1, 安全区 0 }`，不抛异常 |
+| C-3 | 收到系统内存告警不回收 → 低端机被系统杀进程 | `src/game/platform/WechatAdapter.stub.ts`：新增可选 `onMemoryWarning` / `offMemoryWarning` / `triggerGC`，告警时先 `triggerGC()` 再通知订阅者；`src/wechat/main.ts` 订阅后调用 `releaseMemory()`（触发 GC + 清空脏砖 + 释放瞄准快照 + 强制补画一帧），切关（`afterLevelReload()`）同样触发一次 |
+| C-4 | 宿主推送新版本后玩家仍在跑旧包 | `src/game/platform/WechatAdapter.stub.ts`：新增可选 `getUpdateManager()`，在 `onUpdateReady` 时调用 `applyUpdate()`（`onUpdateFailed` 忽略） |
+
+### 12.2 关键设计与取舍
+
+1. **渲染层契约零破坏**：本轮**没有**改动 `Canvas2DRenderer` 的绘制顺序与离屏砖层缓存机制，只**新增**两个只读 getter（`getActiveParticleCount()` / `hasActiveShake()`）与一个导出常量 `MAX_DPR`；所有调试计数（`frameCount` / `brickLayerBlits` / `dirtyCellRepaints` / `brickLayerRebuilds` / `mainThreadArcCalls`）保持原样可读。
+2. **跳帧而不是降画**：静止帧跳过的是「呈现」这一步（省一次全屏缩放 blit），引擎与渲染器的状态推进照常；一旦任何可见元素变化（粒子、震屏、瞄准角、弹窗）就立刻恢复绘制。
+3. **音频恢复口径放宽而非新增状态机**：`interrupted` 不是 WebAudio 标准态，判定写成「非 running 且非 closed」比枚举更稳，也兼容未来微信新增的中间态。
+4. **新增宿主能力一律可选**：所有 `wx.*` 新 API 都以可选成员接入，缺失时走降级分支；测试伪宿主也据此只实现需要验证的部分。
+
+### 12.3 测试证据
+
+| 项目 | 数值 |
+| :--- | :--- |
+| 新增单测 | **22 例**（audio 7 + wechat 7 + platform 8） |
+| 单测总计 | **406 例全绿**（修复前 384 例） |
+| E2E | **9 条全绿**（无新增，微信端改动不影响 Web 端） |
+| `npm run lint` | 零报错（`tsc -p tsconfig.core.json --noEmit` + `tsc --noEmit`） |
+| `npm run bench` | 199 球 / 3000 帧，平均 0.000ms、P95 0.000ms、最大 0.006ms、无 NaN |
+| `npm run test:bot` | **17/20 通关、最低破砖率 70.2%（第 09 关）、无 NaN 无 LOST**，与 V1 基线一致 |
+| `npm run build` | index.html 4.79KB（gzip 1.70KB）/ CSS 12.02KB（gzip 3.30KB）/ JS 189.26KB（gzip 56.30KB） |
+| `npm run build:wechat` | `dist-wechat/game.js` **175.37KB**（179583 字节），6 条禁用串全部未命中 |
+| 内核纯净度 | `src/game/core/` 禁用词命中 **0**；全项目 `eval(` / `new Function(` / `innerHTML` / `outerHTML` / `document.write` 命中 7 处**全部为注释声明** |
+
+### 12.4 本轮踩坑记录
+
+1. **私有回调与 public 方法同名会撞 TS2300**：适配器里 `onMemoryWarning` 既是宿主回调又是对外订阅方法 → 私有回调改名 `onMemoryWarningHandler`，对外方法保持 `onMemoryWarning`。
+2. **跳帧判定必须给「上一帧瞄准角」正确的初值**：首帧若拿 `NaN` 与当前角比较会被判成「画面变化」，导致静止测试里帧计数多一帧 → 构造完引擎后立刻用 `engine.currentAimAngle` 初始化 `lastStaticAimAngle`。
+3. **静止判定要看「挡板是否还在滑动」**：只比对 `paddle.x` 会漏掉正在滑动的那一帧 → 追加 `engine.paddle.x !== engine.paddle.targetX` 条件。
+4. **测试动作要真正改变画面才算「画面变化」**：最初用垂直移动手指，瞄准角恒为 0（正上方），画面其实没变 → 改为水平移动到 (180, 520) 后才真正改变瞄准角。

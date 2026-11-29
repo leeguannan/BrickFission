@@ -31,7 +31,16 @@ interface FakeAdState {
 
 /** 构造微信宿主替身。 */
 function createFakeApi(
-  options: { isEnded?: boolean; launchQuery?: string | Record<string, string> } = {},
+  options: {
+    isEnded?: boolean;
+    launchQuery?: string | Record<string, string>;
+    /** 宿主不提供 `getWindowInfo`（老基础库，只有已废弃的 `getSystemInfoSync`）。 */
+    omitWindowInfo?: boolean;
+    /** 宿主提供内存告警与 triggerGC。 */
+    memoryWarning?: boolean;
+    /** 宿主提供更新管理器。 */
+    updateManager?: boolean;
+  } = {},
 ): {
   api: WechatApi;
   storage: Map<string, unknown>;
@@ -39,11 +48,19 @@ function createFakeApi(
   shared: Array<{ title: string; query?: string }>;
   lifecycle: Array<() => void>;
   showCallbacks: Array<(res: { scene?: number; query?: WechatLaunchQuery }) => void>;
+  memoryWarningCallbacks: Array<(res?: { level?: number }) => void>;
+  updateReadyCallbacks: Array<() => void>;
+  gcCount: () => number;
+  applyUpdateCount: () => number;
 } {
   const storage = new Map<string, unknown>();
   const shared: Array<{ title: string; query?: string }> = [];
   const lifecycle: Array<() => void> = [];
   const showCallbacks: Array<(res: { scene?: number; query?: WechatLaunchQuery }) => void> = [];
+  const memoryWarningCallbacks: Array<(res?: { level?: number }) => void> = [];
+  const updateReadyCallbacks: Array<() => void> = [];
+  let gcCount = 0;
+  let applyUpdateCount = 0;
   const adState: FakeAdState = {
     ad: null as unknown as WechatRewardedVideoAd,
     created: 0,
@@ -79,7 +96,11 @@ function createFakeApi(
   };
 
   const api: WechatApi = {
-    getWindowInfo: () => windowInfo,
+    getWindowInfo: options.omitWindowInfo
+      ? undefined
+      : () => windowInfo,
+    // 老基础库回退路径：没有 getWindowInfo 时只有这个（已废弃）API。
+    getSystemInfoSync: () => windowInfo,
     createCanvas: () => ({
       width: 0,
       height: 0,
@@ -114,13 +135,49 @@ function createFakeApi(
       lifecycle.push(cb as unknown as () => void);
     },
     offAudioInterruptionBegin: () => undefined,
+    onAudioInterruptionEnd: (cb) => {
+      lifecycle.push(cb as unknown as () => void);
+    },
+    offAudioInterruptionEnd: () => undefined,
+    onMemoryWarning: (cb) => {
+      memoryWarningCallbacks.push(cb);
+    },
+    offMemoryWarning: () => undefined,
+    // triggerGC 只有部分机型提供（测试里可单独缺失）。
+    triggerGC: options.memoryWarning
+      ? () => {
+          gcCount += 1;
+        }
+      : undefined,
+    getUpdateManager: options.updateManager
+      ? () => ({
+          onUpdateReady: (cb) => {
+            updateReadyCallbacks.push(cb);
+          },
+          onUpdateFailed: () => undefined,
+          applyUpdate: () => {
+            applyUpdateCount += 1;
+          },
+        })
+      : undefined,
   };
 
   if (options.launchQuery !== undefined) {
     api.getLaunchOptionsSync = () => ({ scene: 1007, query: options.launchQuery });
   }
 
-  return { api, storage, adState, shared, lifecycle, showCallbacks };
+  return {
+    api,
+    storage,
+    adState,
+    shared,
+    lifecycle,
+    showCallbacks,
+    memoryWarningCallbacks,
+    updateReadyCallbacks,
+    gcCount: () => gcCount,
+    applyUpdateCount: () => applyUpdateCount,
+  };
 }
 
 describe('platform / WechatAdapter 窗口与存档', () => {
@@ -309,5 +366,81 @@ describe('platform / WechatAdapter 挑战码 query 透传（Milestone 8 / Step 4
       query: { challenge: 42 } as unknown as WechatLaunchQuery,
     });
     assert.deepEqual(queries, []);
+  });
+});
+
+describe('platform / WechatAdapter 真机平台能力（内存 / 更新 / 窗口回退）', () => {
+  it('宿主没有 getWindowInfo 时回退到 getSystemInfoSync', () => {
+    const { api } = createFakeApi({ omitWindowInfo: true });
+    const adapter = new WechatAdapter({ api });
+    const metrics = adapter.getSystemMetrics();
+    assert.equal(metrics.width, 720);
+    assert.equal(metrics.height, 1280);
+    assert.equal(metrics.dpr, 3);
+    assert.equal(metrics.safeAreaTop, 96);
+    assert.equal(metrics.safeAreaBottom, 40);
+  });
+
+  it('两个窗口 API 都缺失时返回保守默认值（不抛异常）', () => {
+    const { api } = createFakeApi();
+    api.getWindowInfo = undefined;
+    api.getSystemInfoSync = undefined;
+    const adapter = new WechatAdapter({ api });
+    const metrics = adapter.getSystemMetrics();
+    assert.equal(metrics.width, 375);
+    assert.equal(metrics.height, 667);
+    assert.equal(metrics.dpr, 1);
+    assert.equal(metrics.safeAreaTop, 0);
+    assert.equal(metrics.safeAreaBottom, 0);
+  });
+
+  it('宿主内存告警时主动触发一次 GC 并通知订阅者', () => {
+    const { api, memoryWarningCallbacks, gcCount } = createFakeApi({ memoryWarning: true });
+    const adapter = new WechatAdapter({ api });
+    let notified = 0;
+    adapter.onMemoryWarning(() => {
+      notified += 1;
+    });
+
+    memoryWarningCallbacks[0]?.({ level: 10 });
+    assert.equal(gcCount(), 1, '内存告警应触发宿主 GC');
+    assert.equal(notified, 1, '订阅者应收到内存告警');
+  });
+
+  it('宿主不支持 triggerGC 时告警不抛异常', () => {
+    const { api, memoryWarningCallbacks } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    adapter.onMemoryWarning(() => undefined);
+    assert.doesNotThrow(() => memoryWarningCallbacks[0]?.({ level: 10 }));
+  });
+
+  it('手动触发 GC 在宿主不支持时静默跳过', () => {
+    const { api } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    assert.doesNotThrow(() => adapter.triggerGarbageCollect());
+  });
+
+  it('更新就绪时自动应用更新', () => {
+    const { api, updateReadyCallbacks, applyUpdateCount } = createFakeApi({ updateManager: true });
+    // 构造函数即注册 onUpdateReady。
+    new WechatAdapter({ api });
+    updateReadyCallbacks[0]?.();
+    assert.equal(applyUpdateCount(), 1, '更新就绪后应调用 applyUpdate');
+  });
+
+  it('宿主不支持更新管理器时构造不抛异常', () => {
+    const { api } = createFakeApi();
+    assert.doesNotThrow(() => new WechatAdapter({ api }));
+  });
+
+  it('音频打断结束派发 show（物理保持暂停由外壳决定）', () => {
+    const { api, lifecycle } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const states: string[] = [];
+    adapter.onLifecycleChange((state) => states.push(state));
+
+    // 注册顺序：onShow → onHide → onAudioInterruptionBegin → onAudioInterruptionEnd
+    lifecycle[3]?.();
+    assert.deepEqual(states, ['show']);
   });
 });

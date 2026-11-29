@@ -84,7 +84,7 @@ import {
   type WechatCanvas,
   type WechatMenuButtonRect,
 } from '../game/platform/WechatAdapter.stub.js';
-import { Canvas2DRenderer, type RendererDebugCounters } from '../game/render/Canvas2DRenderer.js';
+import { Canvas2DRenderer, MAX_DPR, type RendererDebugCounters } from '../game/render/Canvas2DRenderer.js';
 import {
   CanvasHudRenderer,
   type CanvasHudModel,
@@ -125,6 +125,17 @@ export interface WechatTouchApi {
   offTouchStart(cb: (event: WechatTouchEvent) => void): void;
   offTouchMove(cb: (event: WechatTouchEvent) => void): void;
   offTouchEnd(cb: (event: WechatTouchEvent) => void): void;
+  /**
+   * 触摸被系统取消（**可选**）。
+   *
+   * 例如来电话、弹出系统手势条、微信收到消息横幅时，宿主会取消当前触摸。
+   * 若不处理，`dragging` 会一直保持 true，导致后续触摸被当成「拖动中」而失效，
+   * 表现为「松手后挡板还在跟着手指跑」的死锁。
+   *
+   * 老基础库不提供该 API，调用方必须按「可缺失」处理。
+   */
+  onTouchCancel?(cb: (event?: WechatTouchEvent) => void): void;
+  offTouchCancel?(cb: (event?: WechatTouchEvent) => void): void;
 }
 
 /* ------------------------------------------------------------------ */
@@ -213,6 +224,12 @@ export class WechatGameApp {
 
   private screenWidth = 0;
   private screenHeight = 0;
+  /**
+   * 屏幕像素密度（**已封顶**）。
+   *
+   * 3× 屏按 3 倍像素渲染会让填充率暴涨 2.25 倍，微信端表现为明显发热与掉帧，
+   * 因此与 `Canvas2DRenderer.MAX_DPR` 保持同一口径：统一封顶 2×。
+   */
   private dpr = 1;
   /** 逻辑画布到屏幕的等比缩放与偏移（contain）。 */
   private viewScale = 1;
@@ -233,6 +250,15 @@ export class WechatGameApp {
   private dragging = false;
   private lastTouchX = 0;
   private unlocked = false;
+
+  /**
+   * 上一帧是否处于「静态帧」（用于跳帧判定）。
+   *
+   * 语义：从「动」切到「静」时仍要补画最后一帧；从「静」切到「动」必然重画。
+   */
+  private lastStaticFrame = false;
+  /** 上一次呈现时的瞄准角度（READY_AIM 静态判定用）。 */
+  private lastStaticAimAngle = Number.NaN;
 
   private rafId = 0;
   private lastFrameAt = 0;
@@ -274,6 +300,8 @@ export class WechatGameApp {
     this.save = this.adapter.loadSaveData();
     this.muted = this.save.muted;
     this.engine = this.createEngine(getBuiltinRuntimeConfig(0));
+    // 初始瞄准角度作为「上一帧画面」的基准，避免首帧被误判为画面变化。
+    this.lastStaticAimAngle = this.engine.currentAimAngle;
 
     this.renderer = new Canvas2DRenderer({
       adapter: this.adapter,
@@ -283,7 +311,7 @@ export class WechatGameApp {
     const metrics = this.adapter.getSystemMetrics();
     this.screenWidth = metrics.width;
     this.screenHeight = metrics.height;
-    this.dpr = metrics.dpr > 0 ? metrics.dpr : 1;
+    this.dpr = Math.min(MAX_DPR, metrics.dpr > 0 ? metrics.dpr : 1);
     // 胶囊按钮真实矩形（设备 CSS 像素）：宿主不支持探测时为 null，
     // 布局会回退到 `CanvasHitTester` 的保守估计值。
     this.capsuleDeviceRect = this.adapter.getMenuButtonRect();
@@ -321,7 +349,7 @@ export class WechatGameApp {
     const metrics = this.adapter.getSystemMetrics();
     this.screenWidth = metrics.width;
     this.screenHeight = metrics.height;
-    this.dpr = metrics.dpr > 0 ? metrics.dpr : 1;
+    this.dpr = Math.min(MAX_DPR, metrics.dpr > 0 ? metrics.dpr : 1);
 
     // 第 1 次 createCanvas → 屏幕主画布；第 2 次 → 逻辑画布。
     this.mainCanvas = this.api.createCanvas();
@@ -341,6 +369,8 @@ export class WechatGameApp {
     this.touchApi.onTouchStart(this.onTouchStart);
     this.touchApi.onTouchMove(this.onTouchMove);
     this.touchApi.onTouchEnd(this.onTouchEnd);
+    // 触摸被系统取消（来电 / 系统手势）时复位拖动状态，避免「松手后仍在拖动」的死锁。
+    this.touchApi.onTouchCancel?.(this.onTouchCancel);
 
     this.adapter.onLifecycleChange((state) => {
       // 切后台 / 音频被打断：自动暂停物理并挂起音频（docs/04 §2 合规红线）。
@@ -348,10 +378,18 @@ export class WechatGameApp {
       if (state === 'hide') {
         this.engine.pause();
         this.audio.setPaused(true);
+      } else {
+        // 回到前台（或音频打断结束）：iOS 上音频上下文状态可能是 'interrupted'，
+        // 这里重新 unlock/resume 一次，否则会出现「回前台后一直静音」。
+        void this.audio.unlock();
+        // 系统在后台可能清掉画布内容，回前台必须补画一帧。
+        this.lastStaticFrame = false;
       }
     });
     // 注意：这里只重建布局，不回灌适配器，避免 setBannerVisible ↔ onBannerVisibilityChange 互相递归。
     this.adapter.onBannerVisibilityChange((visible) => this.applyBannerLayout(visible));
+    // 内存告警：适配器已主动触发一次 GC，这里再释放本层可丢弃的引用。
+    this.adapter.onMemoryWarning(() => this.releaseMemory());
 
     this.audio.setMuted(this.muted);
     this.adapter.writeSaveData(this.save);
@@ -373,6 +411,7 @@ export class WechatGameApp {
     this.touchApi.offTouchStart(this.onTouchStart);
     this.touchApi.offTouchMove(this.onTouchMove);
     this.touchApi.offTouchEnd(this.onTouchEnd);
+    this.touchApi.offTouchCancel?.(this.onTouchCancel);
   }
 
   /** 释放全部资源（渲染层、音频、适配器）。 */
@@ -395,7 +434,7 @@ export class WechatGameApp {
 
     this.engine.update(dt);
     this.consumeEvents();
-    this.renderFrame(dt);
+    this.renderFrameIfNeeded(dt);
 
     this.audio.setIntensity(this.engine.activeBallCount, this.engine.currentSpeedMultiplier);
     this.audio.update(dt);
@@ -409,9 +448,65 @@ export class WechatGameApp {
   stepFrame(dtSec: number = FIXED_DT): void {
     this.engine.update(dtSec);
     this.consumeEvents();
-    this.renderFrame(dtSec);
+    this.renderFrameIfNeeded(dtSec);
     this.audio.setIntensity(this.engine.activeBallCount, this.engine.currentSpeedMultiplier);
     this.audio.update(dtSec);
+  }
+
+  /**
+   * 静态帧跳帧（微信端功耗优化）。
+   *
+   * 微信端每帧要把 720×1280 的逻辑画布整块缩放 blit 到屏幕主画布，
+   * 在「瞄准中 / 暂停」这类画面完全静止的阶段，这块全屏 blit 是纯浪费
+   * （GPU 填充率与功耗的主要来源）。
+   *
+   * 判定「画面静止」的条件（全部满足才跳帧）：
+   * - 阶段为 `READY_AIM` / `PAUSED` / `ROGUE_CHOICE`（物理已停）；
+   * - 没有任何弹窗 / 商店 / 三选一面板（面板期间保持逐帧刷新）；
+   * - 没有存活粒子、没有屏幕震动；
+   * - `READY_AIM` 阶段瞄准角度未变化。
+   *
+   * **边界保证**：一旦从「动」变「静」，仍会补画最后一帧（保证画面正确）；
+   * 从「静」变「动」必然重画。渲染层的离屏砖层缓存与全部调试计数保持不变
+   * （跳帧只是不重复画同样的像素，不影响砖层增量重绘语义）。
+   */
+  private renderFrameIfNeeded(dt: number): void {
+    const staticNow = this.isStaticScene();
+    if (!staticNow || !this.lastStaticFrame) {
+      this.renderFrame(dt);
+    }
+    this.lastStaticFrame = staticNow;
+    this.lastStaticAimAngle = this.engine.currentAimAngle;
+  }
+
+  /** 当前画面是否处于「完全静止」状态（可安全跳过重绘与全屏 blit）。 */
+  private isStaticScene(): boolean {
+    const phase = this.engine.currentPhase;
+    if (phase !== 'READY_AIM' && phase !== 'PAUSED' && phase !== 'ROGUE_CHOICE') return false;
+    if (this.modal || this.shop || this.rogue) return false;
+    if (this.renderer.getActiveParticleCount() > 0) return false;
+    if (this.renderer.hasActiveShake()) return false;
+    if (phase === 'READY_AIM') {
+      // 瞄准角度变了 → 瞄准线要重画。
+      if (this.engine.currentAimAngle !== this.lastStaticAimAngle) return false;
+      // 挡板还在滑向目标位置 → 画面仍在动，等它停稳再跳帧。
+      if (this.engine.paddle.x !== this.engine.paddle.targetX) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 内存告警 / 切关时的内存回收。
+   *
+   * - 主动触发一次 GC（宿主支持时生效）；
+   * - 丢掉瞄准预测（每帧新建的数组）与脏砖缓冲的引用；
+   * - 标记下一帧必须重画（砖阵可能已变化）。
+   */
+  private releaseMemory(): void {
+    this.adapter.triggerGarbageCollect();
+    this.dirtyBricks.length = 0;
+    this.snapshot.aim = null;
+    this.lastStaticFrame = false;
   }
 
   private renderFrame(dt: number): void {
@@ -686,6 +781,15 @@ export class WechatGameApp {
       if (logical) this.handleAimPoint(logical.x, logical.y);
     }
     this.handleRelease();
+  };
+
+  /**
+   * 触摸被系统取消（来电、系统手势条、消息横幅等）。
+   *
+   * 只复位拖动状态，**不**触发发球：取消意味着这次手势没有正常结束。
+   */
+  readonly onTouchCancel = (_event?: WechatTouchEvent): void => {
+    this.dragging = false;
   };
 
   /** 屏幕坐标 → 逻辑画布坐标（超出画布返回 null）。 */
@@ -1277,6 +1381,8 @@ export class WechatGameApp {
     this.hitTester.setOverlay(null);
     this.pausedByUi = false;
     this.audio.setPaused(false);
+    // 切关：砖阵已换，旧关卡的网格/贴图引用无人使用，主动回收一次内存。
+    this.releaseMemory();
   }
 
   /** 当前生效皮肤（试用优先于存档选中项）。 */
@@ -1405,6 +1511,8 @@ export class WechatGameApp {
     this.hud = new CanvasHudRenderer({ layout: this.layout });
     this.hitTester = new CanvasHitTester(this.layout);
     this.restoreOverlay();
+    // 布局（安全区 / 胶囊 / Banner）变了 → 画面必须重画一次。
+    this.lastStaticFrame = false;
   }
 
   /** 当前等比 contain 视口（设备 px ↔ 逻辑坐标的唯一映射来源）。 */

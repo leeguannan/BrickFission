@@ -80,9 +80,33 @@ export interface WechatRewardedVideoAd {
   offClose(cb: (res: { isEnded: boolean }) => void): void;
 }
 
+/**
+ * 微信更新管理器（`wx.getUpdateManager()`）。
+ *
+ * 真机上宿主检测到新版本时回调 `onUpdateReady`，此时必须调用 `applyUpdate()`
+ * 才会真正应用更新（否则要等到下次冷启动）。老基础库可能不提供本 API。
+ */
+export interface WechatUpdateManager {
+  onUpdateReady?(cb: () => void): void;
+  onUpdateFailed?(cb: (res: { errMsg: string }) => void): void;
+  applyUpdate?(): void;
+}
+
 /** 微信宿主对象（只列本项目用到的 API）。 */
 export interface WechatApi {
-  getWindowInfo(): WechatWindowInfo;
+  /**
+   * 窗口信息（**可选**）。
+   *
+   * 基础库 2.20.1+ 提供 `wx.getWindowInfo()`；更老的基础库只有已废弃的
+   * `getSystemInfoSync()`，此时由适配器自动回退（见 `getSystemMetrics`）。
+   */
+  getWindowInfo?(): WechatWindowInfo;
+  /**
+   * 已废弃的旧版窗口信息 API（**可选**）。
+   *
+   * 仅作为 `getWindowInfo` 缺失时的回退路径。
+   */
+  getSystemInfoSync?(): WechatWindowInfo;
   createCanvas(): WechatCanvas;
   createWebAudioContext(): unknown;
   createRewardedVideoAd(options: { adUnitId: string }): WechatRewardedVideoAd;
@@ -106,6 +130,35 @@ export interface WechatApi {
   offHide(cb: () => void): void;
   onAudioInterruptionBegin(cb: () => void): void;
   offAudioInterruptionBegin(cb: () => void): void;
+  /**
+   * 音频打断**结束**（**可选**）。
+   *
+   * iOS 17.5+ 的来电 / 其他 App 抢占结束后微信会回调该事件，
+   * 此时音频上下文可恢复（iOS 上状态是 `'interrupted'`，需要显式 resume）。
+   * 老基础库不提供，调用方必须按「可缺失」处理。
+   */
+  onAudioInterruptionEnd?(cb: () => void): void;
+  offAudioInterruptionEnd?(cb: () => void): void;
+  /**
+   * 内存告警（**可选**）。
+   *
+   * 系统内存吃紧时宿主回调该事件（`res.level` 越大越紧急），
+   * 收到后应释放大对象并主动触发一次 GC。
+   */
+  onMemoryWarning?(cb: (res?: { level?: number }) => void): void;
+  offMemoryWarning?(cb: (res?: { level?: number }) => void): void;
+  /**
+   * 主动触发一次 GC（**可选**）。
+   *
+   * 微信小游戏在部分机型上提供该能力，用于切关 / 内存告警后主动回收。
+   */
+  triggerGC?(): void;
+  /**
+   * 更新管理器（**可选**）。
+   *
+   * 宿主检测到新版本时回调 `onUpdateReady`，此时调用 `applyUpdate()` 才会应用更新。
+   */
+  getUpdateManager?(): WechatUpdateManager;
   /**
    * 右上角胶囊按钮矩形（可选）。
    *
@@ -183,6 +236,8 @@ export class WechatAdapter implements IPlatformAdapter {
   private readonly bannerCbs = new Set<(visible: boolean) => void>();
   /** Milestone 8 / Step 4：`onShow` 携带的启动参数订阅者（挑战码入口）。 */
   private readonly queryCbs = new Set<(query: string) => void>();
+  /** 内存告警订阅者（收到宿主告警后应主动释放大对象 / 触发 GC）。 */
+  private readonly memoryWarningCbs = new Set<() => void>();
   private bannerVisible = false;
 
   /** 激励视频广告位单例（微信侧要求复用同一实例）。 */
@@ -205,6 +260,20 @@ export class WechatAdapter implements IPlatformAdapter {
     // 音频被打断：按「切后台」处理 —— 外壳暂停物理并挂起音频。
     this.lifecycleCbs.forEach((cb) => cb('hide'));
   };
+  /**
+   * 音频打断结束（来电挂断 / 其他 App 退出）。
+   *
+   * 广播 `'show'` 让外壳把音频上下文从 `'interrupted'`（iOS 17.5+）
+   * 恢复到 `'running'`；**物理仍保持暂停**，由玩家手动继续（与切后台一致）。
+   */
+  private readonly onAudioInterruptionEnd = (): void => {
+    this.lifecycleCbs.forEach((cb) => cb('show'));
+  };
+  /** 内存告警：先主动触发一次 GC，再通知订阅者释放大对象。 */
+  private readonly onMemoryWarningHandler = (_res?: { level?: number }): void => {
+    this.triggerGarbageCollect();
+    this.memoryWarningCbs.forEach((cb) => cb());
+  };
 
   constructor(options: WechatAdapterOptions = {}) {
     this.api = options.api ?? WechatAdapter.resolveApi();
@@ -213,10 +282,21 @@ export class WechatAdapter implements IPlatformAdapter {
     this.api.onShow(this.onShow);
     this.api.onHide(this.onHide);
     this.api.onAudioInterruptionBegin(this.onAudioInterruption);
+    // 以下均为**可选**宿主 API：老基础库 / 模拟器缺失时静默跳过。
+    this.api.onAudioInterruptionEnd?.(this.onAudioInterruptionEnd);
+    this.api.onMemoryWarning?.(this.onMemoryWarningHandler);
+    this.setupUpdateManager();
   }
 
+  /**
+   * 窗口指标：优先 `getWindowInfo()`，缺失时回退已废弃的 `getSystemInfoSync()`，
+   * 两者都不可用时返回一套保守默认值（保证游戏仍能启动，不抛异常）。
+   */
   getSystemMetrics(): SystemMetrics {
-    const info = this.api.getWindowInfo();
+    const info = this.resolveWindowInfo();
+    if (!info) {
+      return { width: 375, height: 667, dpr: 1, safeAreaTop: 0, safeAreaBottom: 0 };
+    }
     const safeAreaBottom = Math.max(0, info.windowHeight - info.safeArea.bottom);
     return {
       width: info.windowWidth,
@@ -225,6 +305,33 @@ export class WechatAdapter implements IPlatformAdapter {
       safeAreaTop: Math.max(0, info.safeArea.top),
       safeAreaBottom,
     };
+  }
+
+  /**
+   * 读取窗口信息：`getWindowInfo()` → `getSystemInfoSync()` → null。
+   *
+   * 两个 API 都可能缺失或抛异常（老基础库 / 模拟器），因此逐个 try/catch。
+   */
+  private resolveWindowInfo(): WechatWindowInfo | null {
+    try {
+      const probe = this.api.getWindowInfo;
+      if (typeof probe === 'function') {
+        const info = probe.call(this.api);
+        if (info && typeof info.windowWidth === 'number' && info.windowWidth > 0) return info;
+      }
+    } catch {
+      /* 回退到旧版 API */
+    }
+    try {
+      const legacy = this.api.getSystemInfoSync;
+      if (typeof legacy === 'function') {
+        const info = legacy.call(this.api);
+        if (info && typeof info.windowWidth === 'number' && info.windowWidth > 0) return info;
+      }
+    } catch {
+      /* 两条路径都不可用 */
+    }
+    return null;
   }
 
   createOffscreenCanvas(width: number, height: number): AnyCanvas {
@@ -408,14 +515,73 @@ export class WechatAdapter implements IPlatformAdapter {
     this.queryCbs.add(cb);
   }
 
+  /* ---------------------------------------------------------------- */
+  /* 真机平台能力（内存 / 更新）                                       */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 订阅宿主内存告警。
+   *
+   * 宿主回调 `onMemoryWarning` 时适配器已经主动触发过一次 GC，
+   * 订阅者可在此释放大对象（例如丢弃离屏缓存、重建关卡网格）。
+   */
+  onMemoryWarning(cb: () => void): void {
+    this.memoryWarningCbs.add(cb);
+  }
+
+  /**
+   * 主动触发一次 GC（宿主不支持时静默跳过）。
+   *
+   * 用于「切关」与「内存告警」两个时机：此时旧关卡的网格 / 贴图已无人引用，
+   * 主动回收可立刻把内存水位降下来，降低低端机被系统杀进程的概率。
+   */
+  triggerGarbageCollect(): void {
+    try {
+      this.api.triggerGC?.();
+    } catch {
+      /* 宿主不支持或抛异常：忽略 */
+    }
+  }
+
+  /**
+   * 接入微信更新管理器：新版本就绪时自动应用更新。
+   *
+   * 真机上宿主检测到新版本会回调 `onUpdateReady`，此时必须调用
+   * `applyUpdate()` 才会真正生效（否则要等下次冷启动）。
+   * 宿主不提供该 API 时静默跳过。
+   */
+  private setupUpdateManager(): void {
+    try {
+      const probe = this.api.getUpdateManager;
+      if (typeof probe !== 'function') return;
+      const manager = probe.call(this.api);
+      if (!manager) return;
+      manager.onUpdateReady?.(() => {
+        try {
+          manager.applyUpdate?.();
+        } catch {
+          /* 应用失败：等下次冷启动 */
+        }
+      });
+      manager.onUpdateFailed?.(() => {
+        /* 下载失败：忽略，等下次启动自动重试 */
+      });
+    } catch {
+      /* 宿主不支持更新管理：忽略 */
+    }
+  }
+
   /** 释放生命周期监听（微信端切页面时调用）。 */
   dispose(): void {
     this.api.offShow(this.onShow);
     this.api.offHide(this.onHide);
     this.api.offAudioInterruptionBegin(this.onAudioInterruption);
+    this.api.offAudioInterruptionEnd?.(this.onAudioInterruptionEnd);
+    this.api.offMemoryWarning?.(this.onMemoryWarningHandler);
     this.lifecycleCbs.clear();
     this.bannerCbs.clear();
     this.queryCbs.clear();
+    this.memoryWarningCbs.clear();
     this.rewardedAd = null;
     this.adPending = false;
   }

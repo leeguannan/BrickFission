@@ -47,8 +47,13 @@ import type {
 /** 逻辑舞台尺寸（固定竖屏 9:16）。 */
 const LOGICAL_WIDTH = WORLD_WIDTH;
 const LOGICAL_HEIGHT = WORLD_HEIGHT;
-/** DPR 封顶（铁律 4）。 */
-const MAX_DPR = 2;
+/**
+ * DPR 封顶（铁律 4）。
+ *
+ * 3× 屏按 3 倍像素渲染会让填充率暴涨 2.25 倍，微信端表现为明显发热与掉帧，
+ * 因此统一封顶到 2×（导出以便微信外壳使用同一口径）。
+ */
+export const MAX_DPR = 2;
 /** 精灵贴图超采样倍率（烘焙 2x，drawImage 缩回逻辑尺寸，边缘顺滑）。 */
 const SPRITE_SCALE = 2;
 /** 砖块格子间隙（px，像素格栅感）。 */
@@ -250,6 +255,25 @@ export class Canvas2DRenderer implements IRenderer {
   /** 调试计数只读快照（Code Review 验证离屏缓存真实性）。 */
   getDebugCounters(): Readonly<RendererDebugCounters> {
     return this.debug;
+  }
+
+  /**
+   * 当前活跃粒子数（只读）。
+   *
+   * 微信端用它判断「画面是否仍在变化」：粒子全部消失后静态帧才允许跳帧，
+   * 避免粒子在存活期间被跳过（粒子是逐帧推进的，跳帧会改变视觉时长）。
+   */
+  getActiveParticleCount(): number {
+    return this.particles.activeCount;
+  }
+
+  /**
+   * 是否仍有屏幕震动（只读）。
+   *
+   * 震动期间画面每帧都在变，静态跳帧必须让位。
+   */
+  hasActiveShake(): boolean {
+    return this.shakeRemainingMs > 0;
   }
 
   /** 测试/切关时重置计数。 */
