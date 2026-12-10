@@ -451,3 +451,62 @@ dist-wechat/
 - `npm run build`：index.html 4.79KB（gzip 1.70KB）/ CSS 12.02KB（gzip 3.30KB）/ JS 189.26KB（gzip 56.30KB）。
 - `npm run build:wechat`：`dist-wechat/game.js` **175.37KB**，6 条禁用串零命中。
 - 内核纯净度：`src/game/core/` 禁用词命中 **0**。
+
+---
+
+## 13. 微信开发者工具真机预检修复轮落地记录（2026-12-10）
+
+### 13.1 现象与根因
+
+微信开发者工具 **2.02（基础库 3.18.2）** 在真机预检阶段拦截打包产物：
+
+```
+[ game.json 文件内容错误 ] game.json: ["openDataContext"] 不能为 ''
+```
+
+根因是**打包配置**而非游戏代码：`scripts/build-wechat.ts` 的 `GAME_JSON` 声明了三个**从未使用的空占位字段** —— `workers: ""`、`openDataContext: ""`、`subpackages: []`。开发者工具要求 `game.json` 的路径类字段「要么不写、要么写合法路径」，空字符串即判为配置错误（空 `subpackages` 同属无意义占位）。此前所有门禁都只校验 `game.js` 的体积与禁用串，**从不校验 `game.json`**，所以这条错误一路漏到真机预检。
+
+### 13.2 修复内容
+
+| 项 | 内容 | 位置 |
+| :--- | :--- | :--- |
+| 1 | `game.json` 精简为只保留实际使用的字段：`deviceOrientation` / `showStatusBar` / `networkTimeout` | `src/wechat/wechatPackConfig.ts` → `WECHAT_GAME_JSON` |
+| 2 | 新增空字符串路径字段检测（顶层 / 嵌套 / 数组元素全覆盖）与空 `subpackages` 占位检测 | `src/wechat/wechatPackConfig.ts` → `findEmptyStringFields()` / `collectGameJsonViolations()` |
+| 3 | 打包守门新增第 4 条：回读**写盘后的真实产物** `game.json` 校验，违规即退出码 1 | `scripts/build-wechat.ts` |
+| 4 | CI 增加独立 grep 复核 `game.json` 空字符串值（防止绕过脚本手改产物） | `.github/workflows/ci.yml` |
+| 5 | 12 例单测钉死规则 | `src/wechat/__tests__/wechat_pack_config.test.ts` |
+
+打包产物 `dist-wechat/game.json` 现为：
+
+```json
+{
+  "deviceOrientation": "portrait",
+  "showStatusBar": false,
+  "networkTimeout": {
+    "request": 10000
+  }
+}
+```
+
+### 13.3 与 §2 合规红线的对照
+
+| 红线 | 本轮状态 |
+| :--- | :--- |
+| 产物零禁用串（`document.` / `window.` / `eval(` 等） | ✅ 6 条零命中（不变） |
+| 主包体积 150~300KB | ✅ `dist-wechat/game.js` **175.37KB**（不变） |
+| 配置字段不得含空占位 | ✅ 本轮新增守门，脚本 + CI 双层拦截 |
+| 真机预检可导入 | ✅ 阻断本次报错的配置项已移除（仍需真机复核其余机型/基础库组合） |
+
+### 13.4 已知限制（如实说明）
+
+1. **仍未做真机验证**：本轮修的是开发者工具已明确报出的配置错误，修复后是否还有其他基础库版本的 `game.json` 校验差异（如 `libVersion` 侧），需真机复核。
+2. **只覆盖 `game.json`**：`project.config.json` 的 `libVersion`（当前 `3.5.0`）与工具侧默认基础库（用户环境为 3.18.2）未做同步，属工具设置而非产物配置，本轮未改。
+3. **CI 复核是 grep 而非 schema 校验**：能拦住「空字符串值」这一类错误，但不做完整 `game.json` schema 校验（无官方 schema 可依）。
+
+### 13.5 本轮实测
+
+- 新增单测 **12 例**，总计 **418 例全绿**（修复前 406 例）。
+- `npm run lint` 零报错；`npm run build:wechat` 守门全过（新增日志「game.json 空字符串字段：无（通过）」）。
+- 守门有效性：临时回退注入 `workers: ""` / `openDataContext: ""` → 守门报「命中（失败）2 处」且**退出码 1**；恢复后重新打包通过。
+- CI grep 规则：坏 `game.json` 命中、正常产物未命中（无误报）。
+- `npm run test:bot` **17/20 通关、最低破砖率 70.2%**，与 V1 基线一致。

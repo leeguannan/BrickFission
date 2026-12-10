@@ -9,7 +9,9 @@
  *   1. `game.js` 体积必须 < 500KB（目标区间 150KB ~ 300KB）；
  *   2. 产物内不得出现 `document.` / `HTMLCanvasElement` / `localStorage` /
  *      `eval(` / `new Function(`（微信端无 DOM，且禁止 eval 类动态执行）；
- *   3. 产物内不得出现 `window.`（避免误用浏览器全局）。
+ *   3. 产物内不得出现 `window.`（避免误用浏览器全局）；
+ *   4. 产物 `game.json` 不得含空字符串路径字段（开发者工具会判配置错误，
+ *      形如 `["openDataContext"] 不能为 ''`，真机预检直接拦截）。
  *
  * 用法：`npm run build:wechat`
  */
@@ -17,6 +19,10 @@ import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
+import {
+  collectGameJsonViolations,
+  WECHAT_GAME_JSON,
+} from '../src/wechat/wechatPackConfig.js';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(scriptDir, '..');
@@ -39,16 +45,14 @@ const FORBIDDEN_PATTERNS: ReadonlyArray<{ pattern: string; reason: string }> = [
   { pattern: 'window.', reason: '微信小游戏无 window 全局' },
 ];
 
-const GAME_JSON = {
-  deviceOrientation: 'portrait',
-  showStatusBar: false,
-  networkTimeout: {
-    request: 10000,
-  },
-  subpackages: [],
-  workers: '',
-  openDataContext: '',
-};
+/**
+ * `game.json` 内容：**只保留本项目真正用到的字段**。
+ *
+ * 不声明 `workers` / `openDataContext`（空字符串会被微信开发者工具判为配置错误，
+ * 真机预检报 `["openDataContext"] 不能为 ''`），也不声明空的 `subpackages`。
+ * 定义与校验规则见 `src/wechat/wechatPackConfig.ts`（有单测覆盖）。
+ */
+const GAME_JSON = WECHAT_GAME_JSON;
 
 const PROJECT_CONFIG_JSON = {
   appid: 'touristappid',
@@ -78,7 +82,7 @@ const README = `# 《碎砖大裂变》微信小游戏打包产物
 | 文件 | 说明 |
 | --- | --- |
 | \`game.js\` | 微信小游戏入口（单文件 IIFE，由 \`src/wechat/main.ts\` 打包而来） |
-| \`game.json\` | 小游戏配置（\`deviceOrientation: "portrait"\` 竖屏） |
+| \`game.json\` | 小游戏配置（\`deviceOrientation: "portrait"\` 竖屏）；**只含实际使用的字段**，不含 \`workers\` / \`openDataContext\` / \`subpackages\` 等空占位（开发者工具会判 \`["openDataContext"] 不能为 ''\` 错误） |
 | \`project.config.json\` | 微信开发者工具项目配置模板 |
 | \`README_WECHAT.md\` | 本文件（导入步骤与合规要点） |
 
@@ -101,11 +105,14 @@ const README = `# 《碎砖大裂变》微信小游戏打包产物
 - **切后台**：\`wx.onHide\` / \`wx.onAudioInterruptionBegin\` 自动暂停物理并挂起音频，
   回前台由玩家点击继续。
 - **主包体积**：打包脚本内置守门，\`game.js\` 必须 < 500KB（目标 150KB~300KB）。
+- **配置卫生**：\`game.json\` 只保留实际使用的字段；打包守门会校验产物 \`game.json\`
+  不含空字符串路径字段（如 \`workers: ""\` / \`openDataContext: ""\`），这类字段会被
+  微信开发者工具判为配置错误并拦截真机预检。
 
 ## 本地自检
 
 \`\`\`bash
-npm run build:wechat   # 重新打包 + 守门检查（体积 / 禁用字符串）
+npm run build:wechat   # 重新打包 + 守门检查（体积 / 禁用字符串 / game.json 空占位字段）
 \`\`\`
 `;
 
@@ -148,7 +155,8 @@ async function main(): Promise<void> {
   const bundle = await readFile(bundlePath, 'utf8');
   const bytes = (await stat(bundlePath)).size;
 
-  await writeFile(resolve(outDir, 'game.json'), `${JSON.stringify(GAME_JSON, null, 2)}\n`, 'utf8');
+  const gameJsonPath = resolve(outDir, 'game.json');
+  await writeFile(gameJsonPath, `${JSON.stringify(GAME_JSON, null, 2)}\n`, 'utf8');
   await writeFile(
     resolve(outDir, 'project.config.json'),
     `${JSON.stringify(PROJECT_CONFIG_JSON, null, 2)}\n`,
@@ -170,6 +178,20 @@ async function main(): Promise<void> {
     }
   }
 
+  // `game.json` 校验读的是**写盘后的真实产物**（而非内存里的常量），
+  // 这样序列化差异也会被守门覆盖。
+  const gameJsonText = await readFile(gameJsonPath, 'utf8');
+  let parsedGameJson: unknown;
+  try {
+    parsedGameJson = JSON.parse(gameJsonText) as unknown;
+  } catch (error: unknown) {
+    parsedGameJson = undefined;
+    failures.push(`game.json 不是合法 JSON：${String(error)}`);
+  }
+  const gameJsonViolations =
+    parsedGameJson === undefined ? [] : collectGameJsonViolations(parsedGameJson);
+  failures.push(...gameJsonViolations);
+
   process.stdout.write(`[build:wechat] game.js 体积：${formatKb(bytes)}\n`);
   process.stdout.write(
     `[build:wechat] 目标区间：${formatKb(TARGET_MIN_BYTES)} ~ ${formatKb(TARGET_MAX_BYTES)}\n`,
@@ -179,6 +201,11 @@ async function main(): Promise<void> {
       `[build:wechat] 禁用串 \`${pattern}\`：${bundle.includes(pattern) ? '命中（失败）' : '未命中'}\n`,
     );
   }
+  process.stdout.write(
+    `[build:wechat] game.json 空字符串字段：${
+      gameJsonViolations.length === 0 ? '无（通过）' : `命中（失败）${gameJsonViolations.length} 处`
+    }\n`,
+  );
 
   if (failures.length > 0) {
     process.stderr.write('[build:wechat] ✗ 守门检查未通过：\n');

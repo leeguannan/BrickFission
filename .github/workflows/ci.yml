@@ -109,6 +109,12 @@ jobs:
             echo "::error::微信产物出现 DOM / 动态执行相关代码"
             exit 1
           fi
+          GAME_JSON=dist-wechat/game.json
+          test -f "$GAME_JSON"
+          if grep -qE '"[a-zA-Z]+"[[:space:]]*:[[:space:]]*""' "$GAME_JSON"; then
+            echo "::error::微信产物 game.json 含空字符串字段（开发者工具会拒绝，如 [\"openDataContext\"] 不能为 ''）"
+            exit 1
+          fi
           echo "微信产物纯净度复核通过"
 
       - name: 上传构建产物

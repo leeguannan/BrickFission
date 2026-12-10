@@ -115,6 +115,7 @@ src/
 | CP3 | Step 4 UGC 分享竞速闭环：`src/game/levels/challengeCode.ts` + `challengeSession.ts`（纯 TS 分享码编解码）、Web `?challenge=` 启动解析、微信 `onShow query` 冷/热启动解析、结算弹窗「挑战成功 / 刷新纪录 / 分享战绩」+ `shareAppMessage` 转发卡片 | 见 §10 | 新增 **41 例**单测（总计 **367 例**）；`npm run test:e2e` **8 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **171.60KB** |
 | 评审修复轮 | 微信真机 query 对象形态 + 去 `URLSearchParams`、微信端旋转靶心整层重建、`rotateRegion` 顺时针修正、多格 Boss 判定、可破坏列表末尾移除保护、主动发起挑战入口 | 见 §11 | 新增 **17 例**单测（总计 **384 例**）；`npm run test:e2e` **9 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **172.63KB**；产物内 `URLSearchParams` 命中 **0** |
 | 微信真机平台优化轮 | iOS 音频 `interrupted` 状态恢复 + 音频打断结束监听、微信端 DPR 封顶 2×、静止帧跳帧省一次全屏 blit、触摸取消复位、窗口信息 API 回退、内存告警触发 GC、更新管理器自动应用 | 见 §12 | 新增 **22 例**单测（总计 **406 例**）；`npm run test:e2e` **9 条**全绿；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **175.37KB** |
+| 微信真机预检修复轮 | `game.json` 去掉空占位字段（`workers` / `openDataContext` / `subpackages`）+ 打包守门新增「空字符串路径字段」校验 + CI 独立复核 | 见 §13 | 新增 **12 例**单测（总计 **418 例**）；`npm run test:bot` **17/20 + 最低破砖率 70.2%**（与基线逐帧一致）；`dist-wechat/game.js` **175.37KB**（不变） |
 
 ### 5.1 已知文档口径差（提交前如实标注）
 
@@ -136,7 +137,7 @@ src/
 | 命令 | 作用 | 当前结果 |
 | :--- | :--- | :--- |
 | `npm run lint` | `tsc -p tsconfig.core.json --noEmit && tsc --noEmit`（内核纯净 + 全量类型） | 零报错 |
-| `npm test` | `node:test` 单元测试（core / render / audio / levels / platform / ai / studio / wechat） | 406 例全绿 |
+| `npm test` | `node:test` 单元测试（core / render / audio / levels / platform / ai / studio / wechat） | 418 例全绿 |
 | `npm run bench` | 满池物理压测（引擎球池上限 200 球） | 平均 0.007~0.011ms/帧 |
 | `npm run test:bot` | 20 关 AI 无头通关回归（`scripts/test-levels-playthrough.ts`） | **V1 拍板基线**：17/20 通关 + 无 NaN/不可恢复 LOST + 全关破砖率 ≥70% + 单关 ≤300s → 实测 **17/20**，最低破砖率 70.2%（第 09 关），**exit 0** |
 | `npm run test:bot:ci` | 同 `test:bot`（保留别名，CI 与本地同一门禁） | 同上 |
@@ -144,11 +145,11 @@ src/
 | `npm run test:all` | 上述六步串行执行（宽松档口径） | 全绿 |
 | `npm run test:ai` | 仅机器人 AI 单元测试（`src/game/ai/__tests__/`） | 15 例全绿 |
 | `npm run build` | Vite 生产构建 | 产物 JS 189.26KB（gzip 56.30KB），远低于 500KB 目标 |
-| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **175.37KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过，产物内 `URLSearchParams` 命中 0 |
+| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **175.37KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过，`game.json` 空字符串字段守门通过，产物内 `URLSearchParams` 命中 0 |
 
 ### 6.2 分层结构
 
-* **单元测试层**：`src/game/core/__tests__/`、`src/game/render/__tests__/`、`src/game/audio/__tests__/`、`src/game/levels/__tests__/`、`src/game/platform/__tests__/`、`src/studio/__tests__/`、`src/wechat/__tests__/`，共 406 例。
+* **单元测试层**：`src/game/core/__tests__/`、`src/game/render/__tests__/`、`src/game/audio/__tests__/`、`src/game/levels/__tests__/`、`src/game/platform/__tests__/`、`src/studio/__tests__/`、`src/wechat/__tests__/`，共 418 例。
 * **AI 通关回归层**：`src/game/ai/BotBrain.ts` 是**纯逻辑**接球 AI（走廊检测 + 目标选取 + 偏转反解 + 多球接球贪心），与 `GameEngine` 共用同一套物理；`scripts/test-levels-playthrough.ts` 用它驱动 20 个内置关卡，断言无 NaN、无 LOST 提前失败、每关破砖进度达标。
 * **浏览器端到端层**：`playwright.config.ts` 自动拉起 Vite dev server（Chromium headless）；`tests/e2e/game.spec.ts` 覆盖启动健康度、输入链路、玩法链路、商业化链路、Level Studio、Step 2 状态探针、Step 3 三选一 / Boss、Step 4 好友挑战与「主动发起挑战」九条链路。
 * **微信运行时层**：`src/wechat/__tests__/wechat_runtime.test.ts` 在纯 Node 里构造完整 `globalThis.wx` 伪宿主（画布 2D 上下文 / 触摸 / windowInfo / storage / 激励视频 / WebAudioContext / 启动 query / 内存告警 / 更新管理器），直接驱动微信入口跑 300+ 帧，验证启动发球、拖动控板、触发技能、点击 HUD 暂停·商店·结算复活、切后台自动暂停并挂起音频、好友挑战冷/热启动（**字符串与对象两种 query 形态**）与战绩分享、普通关主动发起挑战、Step 3 选关与旋转靶心整层重建，以及本轮新增的 **DPR 封顶 / 触摸取消复位 / 内存告警触发 GC / iOS 打断恢复 / 静止帧跳帧**。
@@ -613,3 +614,52 @@ src/
 2. **跳帧判定必须给「上一帧瞄准角」正确的初值**：首帧若拿 `NaN` 与当前角比较会被判成「画面变化」，导致静止测试里帧计数多一帧 → 构造完引擎后立刻用 `engine.currentAimAngle` 初始化 `lastStaticAimAngle`。
 3. **静止判定要看「挡板是否还在滑动」**：只比对 `paddle.x` 会漏掉正在滑动的那一帧 → 追加 `engine.paddle.x !== engine.paddle.targetX` 条件。
 4. **测试动作要真正改变画面才算「画面变化」**：最初用垂直移动手指，瞄准角恒为 0（正上方），画面其实没变 → 改为水平移动到 (180, 520) 后才真正改变瞄准角。
+
+---
+
+## 13. 微信真机预检修复轮交付说明（2026-12-10）
+
+### 13.1 问题与根因
+
+微信开发者工具 **2.02（基础库 3.18.2）** 真机预检阶段直接拦截打包产物：
+
+```
+[ game.json 文件内容错误 ] game.json: ["openDataContext"] 不能为 ''
+```
+
+根因不在代码，而在**打包配置**：`scripts/build-wechat.ts` 的 `GAME_JSON` 声明了三个**从未使用的空占位字段** —— `workers: ""`、`openDataContext: ""`、`subpackages: []`。微信开发者工具对 `game.json` 的路径类字段要求「要么不写、要么写合法路径」，空字符串会被判为配置错误；`subpackages` 空数组同样是无意义占位。
+
+### 13.2 交付内容
+
+| 项 | 内容 | 位置 |
+| :--- | :--- | :--- |
+| 1 | `game.json` 精简为**只保留实际使用的字段**：`deviceOrientation` / `showStatusBar` / `networkTimeout` | `src/wechat/wechatPackConfig.ts` 的 `WECHAT_GAME_JSON`（由 `scripts/build-wechat.ts` 引用） |
+| 2 | 新增**空字符串路径字段**检测（顶层 / 嵌套 / 数组元素全覆盖）+ 空 `subpackages` 占位检测 | `src/wechat/wechatPackConfig.ts` 的 `findEmptyStringFields()` / `collectGameJsonViolations()` |
+| 3 | 打包守门新增第 4 条：校验**写盘后的真实产物** `game.json`（回读 + `JSON.parse` + 校验），违规即以退出码 1 失败 | `scripts/build-wechat.ts` |
+| 4 | CI 增加**独立于脚本**的 `game.json` 复核（grep 空字符串值），防止有人绕过打包脚本手改产物 | `.github/workflows/ci.yml`「微信产物纯净度复核」 |
+| 5 | 12 例单测钉死规则（字段口径 / 空字符串检测 / 违规原因） | `src/wechat/__tests__/wechat_pack_config.test.ts` |
+
+### 13.3 关键设计与取舍
+
+1. **规则要能被单测覆盖，就不能只写在脚本里**：`scripts/` 不在 `tsconfig.json` 的 `include` 范围内（`lint` 的全量 `tsc --noEmit` 只覆盖 `src/**/*.ts`），脚本内联逻辑既不被类型检查也不被单测覆盖 → 因此把配置常量与校验函数抽到 `src/wechat/wechatPackConfig.ts`（纯逻辑、无宿主 API），脚本只做编排。
+2. **校验对象是产物文件而非内存常量**：`game.json` 写盘后回读再 `JSON.parse` 校验，序列化差异同样被守门覆盖。
+3. **检测口径覆盖嵌套与数组**：不只查 `workers` / `openDataContext` 两个已知字段，而是递归找**任意层级**的空字符串值（路径形如 `networkTimeout.request`、`list[0]`），避免将来新增字段时再踩同一个坑。
+4. **不越界改 `project.config.json`**：本轮只处理 `game.json`；`libVersion` 等工具侧配置保持原样。
+
+### 13.4 测试证据
+
+| 项目 | 数值 |
+| :--- | :--- |
+| 新增单测 | **12 例**（`src/wechat/__tests__/wechat_pack_config.test.ts`） |
+| 单测总计 | **418 例全绿**（修复前 406 例） |
+| `npm run lint` | 零报错 |
+| `npm run build:wechat` | `dist-wechat/game.js` **175.37KB**（不变）；新增日志「game.json 空字符串字段：无（通过）」 |
+| 守门有效性验证 | **临时回退**注入 `workers: ""` / `openDataContext: ""` 后重跑打包 → 守门报「命中（失败）2 处」并以 **退出码 1** 失败；恢复后重新打包通过 |
+| CI grep 规则验证 | 坏 `game.json`（含 `"workers": ""`）**命中**；正常产物**未命中**（无误报） |
+| `npm run test:bot` | **17/20 通关、最低破砖率 70.2%（第 09 关）、无 NaN 无 LOST**，与 V1 基线一致 |
+
+### 13.5 本轮踩坑记录
+
+1. **打包脚本此前是「测试盲区」**：`scripts/` 不在 tsconfig 的 `include` 内，`lint` 从不检查 `scripts/build-wechat.ts` 的类型错误。把它抽成 `src/` 模块后，配置常量与校验函数一并进入类型检查与单测覆盖。
+2. **守门必须是「能失败」的断言**：新增校验先用临时回退（把空占位字段塞回去）验证确实会以退出码 1 失败，再恢复，避免写出恒真断言。
+3. **CI 复核要与脚本守门分两层**：脚本守门负责开发期即时反馈，CI 的独立 grep 负责防「绕过脚本手改 `dist-wechat/`」；两层都通过才算闭环。
