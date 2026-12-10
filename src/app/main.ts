@@ -172,6 +172,7 @@ class GameApp {
     this.hud.fillSkinSelect(SKIN_LABELS, this.save.selectedPaddleSkin, this.save.unlockedSkins);
     this.bindStudioButton();
     this.hud.setLevelNo(1);
+    this.hud.setLevelName(this.currentLevelLabel());
     this.hud.setSpeedLabel(1);
     this.hud.setSoundLabel(this.muted);
     this.hud.setCoins(this.save.coins);
@@ -972,6 +973,7 @@ class GameApp {
     this.resultShown = false;
     this.dirtyBricks.length = 0;
     this.hud.setLevelNo(this.levelIndex + 1);
+    this.hud.setLevelName(this.currentLevelLabel());
     this.hud.setSpeedLabel(1);
     this.hud.setPausedLabel(false);
     this.audio.setPaused(false);
@@ -1061,6 +1063,8 @@ class GameApp {
   private syncHud(): void {
     const inv = this.engine.skillInventory;
     this.hud.setSkillCounts(inv.multiLaunchCount, inv.tripleSplitCount);
+    // 街机连击脉冲（舞台中下侧，不挡砖阵与挡板）
+    this.hud.setCombo(this.engine.combo);
     // 暂停态每帧同步（含后台自动暂停/恢复），保证按钮图标与真实状态一致。
     this.hud.setPausedLabel(this.engine.currentPhase === 'PAUSED');
     this.hud.setCoins(this.save.coins);

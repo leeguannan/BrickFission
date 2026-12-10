@@ -22,6 +22,7 @@
 import { GameEngine } from '../game/core/GameEngine.js';
 import {
   FIXED_DT,
+  PADDLE_Y,
   REVIVE_BALL_COUNT,
   SKILL_REFILL_COUNT,
   WORLD_HEIGHT,
@@ -43,6 +44,7 @@ import type { IAudioEngine } from '../game/audio/IAudioEngine.js';
 import { WebAudioEngine } from '../game/audio/WebAudioEngine.js';
 import {
   CanvasHitTester,
+  buildLevelSelectRegions,
   buildModalRegions,
   buildRogueRegions,
   buildShopRegions,
@@ -88,6 +90,8 @@ import { Canvas2DRenderer, MAX_DPR, type RendererDebugCounters } from '../game/r
 import {
   CanvasHudRenderer,
   type CanvasHudModel,
+  type CanvasLevelSelectModel,
+  type CanvasLevelTile,
   type CanvasModalAction,
   type CanvasModalModel,
   type CanvasRogueCard,
@@ -96,6 +100,8 @@ import {
   type CanvasShopModel,
 } from '../game/render/CanvasHudRenderer.js';
 import type { DirtyBrickUpdate, GameSnapshot, RenderContextData } from '../game/render/IRenderer.js';
+import { RING_COLOR_CYAN, RING_COLOR_GOLD, RING_COLOR_ROSE } from '../game/render/RingEffectPool.js';
+import { HINT_FEVER, HINT_PRECISE } from '../game/render/HintPool.js';
 
 /* ------------------------------------------------------------------ */
 /* 触摸事件结构（不引用任何 wx 全局类型）                                */
@@ -218,6 +224,9 @@ export class WechatGameApp {
   private readonly modalHandlers: (() => void)[] = [];
   private shop: CanvasShopModel | null = null;
   private readonly shopRows: ShopRowState[] = [];
+  /** 选关面板（经典 20 关 / Step 3 挑战关分页）。 */
+  private levelSelect: CanvasLevelSelectModel | null = null;
+  private levelSelectTab: 'classic' | 'step3' = 'classic';
 
   /** 弹窗是否因为 UI 而暂停了物理（关闭时需要恢复）。 */
   private pausedByUi = false;
@@ -244,6 +253,8 @@ export class WechatGameApp {
 
   private mainCanvas: WechatCanvas | null = null;
   private mainCtx: CanvasRenderingContext2D | null = null;
+  /** 预烘焙的屏幕底板（深空渐变 + 舞台微光边框），每帧只 blit 不新建渐变。 */
+  private backdropCanvas: AnyCanvas | null = null;
   private logicCanvas: WechatCanvas | null = null;
   private logicCtx: CanvasRenderingContext2D | null = null;
 
@@ -486,6 +497,7 @@ export class WechatGameApp {
     if (this.modal || this.shop || this.rogue) return false;
     if (this.renderer.getActiveParticleCount() > 0) return false;
     if (this.renderer.hasActiveShake()) return false;
+    if (this.renderer.hasActiveEffects()) return false;
     if (phase === 'READY_AIM') {
       // 瞄准角度变了 → 瞄准线要重画。
       if (this.engine.currentAimAngle !== this.lastStaticAimAngle) return false;
@@ -549,12 +561,29 @@ export class WechatGameApp {
     this.presentToScreen();
   }
 
-  /** 把逻辑画布缩放绘制到屏幕主画布。 */
+  /**
+   * 把逻辑画布缩放绘制到屏幕主画布。
+   *
+   * 长屏上下不再留生硬纯黑条：先 blit 一张**预烘焙**的深空底板
+   * （#040817 → #081230 渐变 + 舞台四周柔和微光边框），再叠逻辑舞台。
+   */
   private presentToScreen(): void {
     const ctx = this.mainCtx;
     const canvas = this.logicCanvas;
     if (!ctx || !canvas) return;
-    ctx.clearRect(0, 0, this.screenWidth, this.screenHeight);
+    if (this.backdropCanvas) {
+      ctx.drawImage(
+        this.backdropCanvas as unknown as CanvasImageSource,
+        0,
+        0,
+        this.screenWidth,
+        this.screenHeight,
+      );
+    } else {
+      ctx.clearRect(0, 0, this.screenWidth, this.screenHeight);
+      ctx.fillStyle = '#040817';
+      ctx.fillRect(0, 0, this.screenWidth, this.screenHeight);
+    }
     const drawWidth = WORLD_WIDTH * this.viewScale;
     const drawHeight = WORLD_HEIGHT * this.viewScale;
     ctx.drawImage(
@@ -566,12 +595,56 @@ export class WechatGameApp {
     );
   }
 
+  /**
+   * 预烘焙屏幕底板（深空渐变 + 星云微光 + 舞台微光边框）。
+   *
+   * 只在视口变换变化时执行一次；主循环内只做 1 次 drawImage，零渐变创建、零分配。
+   */
+  private bakeBackdrop(): void {
+    if (!this.mainCanvas) return;
+    const w = this.screenWidth;
+    const h = this.screenHeight;
+    if (w <= 0 || h <= 0) return;
+    const canvas = this.adapter.createOffscreenCanvas(Math.round(w * this.dpr), Math.round(h * this.dpr));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    const base = ctx.createLinearGradient(0, 0, 0, h);
+    base.addColorStop(0, '#040817');
+    base.addColorStop(1, '#081230');
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, w, h);
+
+    const nebula = ctx.createRadialGradient(w * 0.5, h * 0.5, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.8);
+    nebula.addColorStop(0, 'rgba(46, 58, 148, 0.32)');
+    nebula.addColorStop(1, 'rgba(4, 8, 23, 0)');
+    ctx.fillStyle = nebula;
+    ctx.fillRect(0, 0, w, h);
+
+    const stageX = this.viewOffsetX;
+    const stageY = this.viewOffsetY;
+    const stageW = WORLD_WIDTH * this.viewScale;
+    const stageH = WORLD_HEIGHT * this.viewScale;
+    const glow = Math.max(2, 12 * this.viewScale);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
+    ctx.lineWidth = glow;
+    ctx.strokeRect(stageX - glow * 0.5, stageY - glow * 0.5, stageW + glow, stageH + glow);
+    const edge = Math.max(1, 2 * this.viewScale);
+    ctx.strokeStyle = 'rgba(124, 162, 255, 0.34)';
+    ctx.lineWidth = edge;
+    ctx.strokeRect(stageX - edge * 0.5, stageY - edge * 0.5, stageW + edge, stageH + edge);
+
+    this.backdropCanvas = canvas;
+  }
+
   /** 计算逻辑画布到屏幕主画布的等比缩放与居中偏移。 */
   private updateViewTransform(): void {
     const viewport = this.containViewport();
     this.viewScale = viewport.scale;
     this.viewOffsetX = viewport.offsetX;
     this.viewOffsetY = viewport.offsetY;
+    this.bakeBackdrop();
   }
 
   /* ---------------------------------------------------------------- */
@@ -641,10 +714,14 @@ export class WechatGameApp {
         this.renderer.triggerScreenShake(12, 320);
         this.adapter.vibrateShort('heavy');
         this.spawnBurstParticles(event.x, event.y, event.affectedCount + 6, 6);
+        // 冲击波光环 + 极短柔闪白罩层
+        this.renderer.spawnRing(event.x, event.y, RING_COLOR_GOLD, 10, 120, 0.42);
+        this.renderer.triggerFlash(0.32, 170);
         break;
       case 'PRISM_SPLIT':
         this.audio.playPrismSplit();
         this.spawnBurstParticles(event.x, event.y, 6, 5);
+        this.renderer.spawnRing(event.x, event.y, RING_COLOR_CYAN, 6, 70, 0.32);
         break;
       case 'CORE_GRANTED':
         this.audio.playCoreGrant();
@@ -653,12 +730,18 @@ export class WechatGameApp {
         break;
       case 'PRECISE_CATCH':
         this.audio.playPreciseCatch();
+        // 挡板精确接球：扩散光环 + PRECISE! 脉冲
+        this.renderer.spawnRing(this.engine.paddle.x, PADDLE_Y - 12, RING_COLOR_CYAN, 8, 90, 0.36);
+        this.renderer.spawnHint(WORLD_WIDTH * 0.5, 880, HINT_PRECISE, 0);
         break;
       case 'FEVER_ACTIVATED':
         this.audio.playFeverActivate();
         this.audio.setFever(true);
         this.renderer.triggerScreenShake(16, 420);
         this.adapter.vibrateShort('heavy');
+        this.renderer.spawnRing(WORLD_WIDTH * 0.5, 640, RING_COLOR_ROSE, 20, 260, 0.55);
+        this.renderer.triggerFlash(0.4, 220);
+        this.renderer.spawnHint(WORLD_WIDTH * 0.5, 880, HINT_FEVER, 0);
         break;
       case 'FEVER_ENDED':
         this.audio.playFeverEnd();
@@ -680,11 +763,15 @@ export class WechatGameApp {
       case 'BOSS_PHASE_CHANGED':
         this.audio.playBossPhase();
         this.renderer.triggerScreenShake(14, 360);
+        this.renderer.spawnRing(WORLD_WIDTH * 0.5, 420, RING_COLOR_ROSE, 20, 220, 0.5);
+        this.renderer.triggerFlash(0.28, 180);
         break;
       case 'BOSS_DEFEATED':
         this.audio.playBossDefeated();
         this.renderer.triggerScreenShake(18, 480);
         this.adapter.vibrateShort('heavy');
+        this.renderer.spawnRing(WORLD_WIDTH * 0.5, 420, RING_COLOR_GOLD, 30, 320, 0.7);
+        this.renderer.triggerFlash(0.45, 260);
         break;
       default:
         break;
@@ -856,6 +943,22 @@ export class WechatGameApp {
       if (handler) handler();
       return;
     }
+    if (region.kind === 'level') {
+      if (region.id === 'level.close') {
+        this.closeLevelSelect();
+        return;
+      }
+      if (region.id === 'level.tab.classic' || region.id === 'level.tab.step3') {
+        this.levelSelectTab = region.id === 'level.tab.classic' ? 'classic' : 'step3';
+        this.refreshLevelSelect();
+        return;
+      }
+      if (region.id.startsWith('level.pick.')) {
+        const index = Number(region.id.slice('level.pick.'.length));
+        if (Number.isInteger(index)) this.pickLevel(index);
+      }
+      return;
+    }
     if (region.kind === 'rogue') {
       const index = Number(region.id.slice('rogue.card.'.length));
       if (Number.isInteger(index)) this.pickRogueBuff(index);
@@ -883,6 +986,8 @@ export class WechatGameApp {
   private cycleSpeed(): void {
     const next = this.engine.currentSpeedMultiplier >= 3 ? 1 : this.engine.currentSpeedMultiplier + 1;
     this.engine.setSpeedMultiplier(next);
+    // HUD 文案变了：静止帧状态下也必须立刻重绘一次。
+    this.lastStaticFrame = false;
   }
 
   private toggleMuted(): void {
@@ -890,6 +995,8 @@ export class WechatGameApp {
     this.audio.setMuted(this.muted);
     this.save.muted = this.muted;
     this.adapter.writeSaveData(this.save);
+    // 喇叭图标变了：静止帧状态下也必须立刻重绘一次。
+    this.lastStaticFrame = false;
   }
 
   private useMultiLaunch(): void {
@@ -964,30 +1071,81 @@ export class WechatGameApp {
     );
   }
 
-  /** 选关弹窗（上一关 / 下一关 / 返回）。 */
+  /**
+   * 选关面板（经典 20 关 / Step 3 挑战关分页 + 关卡状态 + 个人最佳用时）。
+   *
+   * 面板是模态的：打开时若物理在跑则暂停，HUD 常驻热区整体失效。
+   */
   private openLevelSelectModal(): void {
-    const hasPrev = this.levelIndex > 0;
-    const hasNext = this.levelIndex + 1 < this.totalLevelCount();
-    this.showModal(
-      '选关',
-      `当前：第 ${this.levelIndex + 1} 关 · ${this.currentLevelName()}（已解锁 ${this.save.unlockedLevel} 关）`,
-      [
-        { id: 'prev', label: '上一关' },
-        { id: 'next', label: '下一关' },
-        { id: 'back', label: '返回', primary: true },
-      ],
-      [
-        () => {
-          if (hasPrev) this.switchLevel(this.levelIndex - 1);
-          this.openLevelSelectModal();
-        },
-        () => {
-          if (hasNext) this.switchLevel(this.levelIndex + 1);
-          this.openLevelSelectModal();
-        },
-        () => this.openPauseModal(),
-      ],
+    if (this.engine.currentPhase === 'PLAYING') {
+      this.engine.pause();
+      this.audio.setPaused(true);
+      this.pausedByUi = true;
+    }
+    this.levelSelectTab = this.levelIndex >= BUILTIN_LEVEL_COUNT ? 'step3' : 'classic';
+    this.modal = null;
+    this.modalHandlers.length = 0;
+    this.refreshLevelSelect();
+  }
+
+  /** 按当前分页重建选关模型与命中区（切页 / 选关后复用）。 */
+  private refreshLevelSelect(): void {
+    const tab = this.levelSelectTab;
+    const isClassic = tab === 'classic';
+    const start = isClassic ? 0 : BUILTIN_LEVEL_COUNT;
+    const count = isClassic ? BUILTIN_LEVEL_COUNT : STEP3_DEMO_LEVEL_COUNT;
+    const tiles: CanvasLevelTile[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const index = start + i;
+      const step3 = index >= BUILTIN_LEVEL_COUNT;
+      const def = step3
+        ? STEP3_DEMO_LEVELS[index - BUILTIN_LEVEL_COUNT] ?? STEP3_DEMO_LEVELS[0]!
+        : getBuiltinLevel(index);
+      const best = this.save.bestTimesSec[def.id];
+      tiles.push({
+        index,
+        no: index + 1,
+        name: def.name ?? `关卡 ${index + 1}`,
+        // Step 3 挑战关是可选关：不做解锁校验。
+        unlocked: step3 ? true : index + 1 <= this.save.unlockedLevel,
+        cleared: best !== undefined,
+        bestTimeSec: typeof best === 'number' ? best : null,
+        current: index === this.levelIndex,
+      });
+    }
+    const currentTile = tiles.find((tile) => tile.index === this.levelIndex) ?? null;
+    this.levelSelect = {
+      tab,
+      currentName: currentTile ? currentTile.name : this.currentLevelName(),
+      currentNo: this.levelIndex + 1,
+      currentUnlocked: currentTile ? currentTile.unlocked : true,
+      currentCleared: currentTile ? currentTile.cleared : false,
+      currentBestTimeSec: currentTile ? currentTile.bestTimeSec : null,
+      tiles,
+    };
+    this.hitTester.setOverlay(
+      buildLevelSelectRegions(this.layout, tiles.map((tile) => tile.index)),
     );
+  }
+
+  /** 关闭选关面板（回到暂停面板）。 */
+  private closeLevelSelect(): void {
+    this.levelSelect = null;
+    this.openPauseModal();
+  }
+
+  /** 在选关面板里点某一块关卡瓷砖。 */
+  private pickLevel(index: number): void {
+    if (index === this.levelIndex) {
+      this.closeLevelSelect();
+      return;
+    }
+    if (index >= BUILTIN_LEVEL_COUNT) {
+      this.loadStep3Level(index - BUILTIN_LEVEL_COUNT);
+      return;
+    }
+    if (index + 1 > this.save.unlockedLevel) return;
+    this.switchLevel(index);
   }
 
   /** 可选关卡总数（20 关内置 + Step 3 挑战关）。 */
@@ -1376,6 +1534,7 @@ export class WechatGameApp {
     this.dirtyBricks.length = 0;
     this.modal = null;
     this.shop = null;
+    this.levelSelect = null;
     this.modalHandlers.length = 0;
     this.shopRows.length = 0;
     this.hitTester.setOverlay(null);
@@ -1459,6 +1618,7 @@ export class WechatGameApp {
       aimHint: this.engine.currentPhase === 'READY_AIM' ? '拖动瞄准，松手发球' : '',
       modal: this.modal,
       shop: this.shop,
+      levelSelect: this.levelSelect,
     };
   }
 
@@ -1508,7 +1668,13 @@ export class WechatGameApp {
       bannerVisible: this.bannerVisible,
       capsuleRect: this.capsuleLogicalRect,
     });
-    this.hud = new CanvasHudRenderer({ layout: this.layout });
+    // 圆角底板 / 图标在布局变化时预烘焙到离屏小画布，主循环只 drawImage。
+    // 构造函数阶段主画布尚未创建（宿主第 1 次 createCanvas 才是主画布），
+    // 此时不烘焙，避免抢占主画布的创建次序。
+    const factory = this.mainCanvas
+      ? (w: number, h: number): AnyCanvas => this.adapter.createOffscreenCanvas(w, h)
+      : undefined;
+    this.hud = new CanvasHudRenderer({ layout: this.layout, createOffscreenCanvas: factory });
     this.hitTester = new CanvasHitTester(this.layout);
     this.restoreOverlay();
     // 布局（安全区 / 胶囊 / Banner）变了 → 画面必须重画一次。
@@ -1528,6 +1694,10 @@ export class WechatGameApp {
   private restoreOverlay(): void {
     if (this.rogue) {
       this.hitTester.setOverlay(buildRogueRegions(this.layout, this.rogue.options.map((c) => c.id)));
+    } else if (this.levelSelect) {
+      this.hitTester.setOverlay(
+        buildLevelSelectRegions(this.layout, this.levelSelect.tiles.map((tile) => tile.index)),
+      );
     } else if (this.modal) {
       this.hitTester.setOverlay(buildModalRegions(this.layout, this.modal.actions.length));
     } else if (this.shop) {
@@ -1549,6 +1719,11 @@ export class WechatGameApp {
   /** 当前弹窗标题（空串表示无弹窗）。 */
   get currentModalTitle(): string {
     return this.modal?.title ?? '';
+  }
+
+  /** 选关面板是否打开。 */
+  get currentLevelSelectVisible(): boolean {
+    return this.levelSelect !== null;
   }
 
   /** 当前商店条目数（0 表示未打开）。 */

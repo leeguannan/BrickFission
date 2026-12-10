@@ -15,32 +15,42 @@
       <div id="stage-frame">
         <canvas id="game-canvas" width="720" height="1280" aria-label="碎砖大裂变游戏画布"></canvas>
 
-        <!-- 顶部栏：DOM 实现，点击事件与画布控板严格隔离 -->
+        <!-- 顶部微玻璃胶囊条：DOM 实现，点击事件与画布控板严格隔离 -->
         <div id="top-bar" class="ui-layer">
           <div class="top-group left">
-            <button id="btn-speed" class="icon-btn" type="button" aria-label="快进倍率">1x</button>
-            <button id="btn-restart" class="icon-btn" type="button" aria-label="重开">↻</button>
-            <button id="btn-studio" class="icon-btn" type="button" aria-label="关卡工作台">🛠</button>
-          </div>
-          <div class="top-group center">
-            <span id="level-dot" class="level-dot"></span>
-            <span id="level-no" class="level-no">01</span>
+            <span id="level-chip" class="level-chip">
+              <span id="level-dot" class="level-dot"></span>
+              <span class="level-text">第 <span id="level-no" class="level-no">01</span> 关</span>
+              <span id="level-name" class="level-name"></span>
+            </span>
+            <span class="coin-chip" aria-label="金币数">
+              <span class="coin-icon" aria-hidden="true"></span>
+              <span id="coin-count">0</span>
+            </span>
           </div>
           <div class="top-group right">
-            <span class="coin-chip" aria-label="金币数"><span class="coin-icon">🪙</span><span id="coin-count">0</span></span>
-            <button id="btn-shop" class="icon-btn" type="button" aria-label="皮肤商店">🛍</button>
+            <button id="btn-speed" class="icon-btn" type="button" aria-label="快进倍率">1x</button>
+            <button id="btn-restart" class="icon-btn" type="button" aria-label="重开">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5a6.5 6.5 0 1 0 6.2 8.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M10 1.2v4.6l3.4-2.3z" fill="currentColor"/></svg>
+            </button>
+            <button id="btn-studio" class="icon-btn" type="button" aria-label="关卡工作台">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="7" cy="6" r="2" fill="currentColor"/><circle cx="13" cy="10" r="2" fill="currentColor"/><circle cx="8" cy="14" r="2" fill="currentColor"/></svg>
+            </button>
+            <button id="btn-shop" class="icon-btn" type="button" aria-label="皮肤商店">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="5.6" r="3.2" fill="currentColor"/><rect x="2" y="11.4" width="16" height="5.2" rx="2.6" fill="currentColor"/></svg>
+            </button>
             <button id="btn-sound" class="icon-btn" type="button" aria-label="静音开关">♪</button>
             <button id="btn-pause" class="icon-btn" type="button" aria-label="暂停">||</button>
           </div>
         </div>
 
-        <!-- Milestone 5 / Step 2：Fever 能量条（精准接球累积，满 100 触发暴走） -->
+        <!-- Milestone 5 / Step 2：Fever 能量轨（平时只是一条 6px 纤细荧光轨） -->
         <div id="fever-bar" class="ui-layer fever-bar" aria-label="Fever 能量条">
           <div id="fever-fill" class="fever-fill"></div>
           <span id="fever-label" class="fever-label">FEVER</span>
         </div>
 
-        <!-- Milestone 7 / Step 3：像素 Boss 血条（本体血量 + 护盾） -->
+        <!-- Milestone 7 / Step 3：像素 Boss 血条（本体血量 + 护盾，与 Fever 轨共用槽位） -->
         <div id="boss-bar" class="ui-layer boss-bar" aria-label="Boss 血条">
           <span id="boss-label" class="boss-label">像素核心</span>
           <div class="boss-track">
@@ -49,13 +59,25 @@
           </div>
         </div>
 
-        <!-- 左侧技能列 -->
-        <div id="skill-column" class="ui-layer">          <button id="btn-skill-blue" class="skill-btn blue" type="button" aria-label="蓝标连发">
-            <span class="skill-glyph dots-h">●●●</span>
+        <!-- 街机连击脉冲（舞台中下侧，不挡砖阵与挡板） -->
+        <div id="combo-pulse" class="ui-layer combo-pulse" aria-hidden="true"></div>
+
+        <!-- 左侧技能列：圆角立体街机按键 -->
+        <div id="skill-column" class="ui-layer">
+          <button id="btn-skill-blue" class="skill-btn blue" type="button" aria-label="蓝标连发">
+            <svg class="skill-icon" viewBox="0 0 32 32" aria-hidden="true">
+              <circle cx="8" cy="20" r="4.4" fill="#fff"/><circle cx="16" cy="10" r="4.4" fill="#fff"/><circle cx="24" cy="20" r="4.4" fill="#fff"/>
+            </svg>
+            <span class="skill-label">连发</span>
             <span id="skill-blue-count" class="skill-count">0</span>
           </button>
           <button id="btn-skill-orange" class="skill-btn orange" type="button" aria-label="橙标分裂">
-            <span class="skill-glyph tri">●<br />●●</span>
+            <svg class="skill-icon" viewBox="0 0 32 32" aria-hidden="true">
+              <circle cx="16" cy="23" r="4" fill="#fff"/>
+              <path d="M16 19 7 9M16 19V6M16 19l9-10" stroke="#fff" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+              <circle cx="7" cy="8" r="3" fill="#fff"/><circle cx="16" cy="5.5" r="3" fill="#fff"/><circle cx="25" cy="8" r="3" fill="#fff"/>
+            </svg>
+            <span class="skill-label">分裂</span>
             <span id="skill-orange-count" class="skill-count">0</span>
           </button>
         </div>

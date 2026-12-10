@@ -214,13 +214,82 @@ test('球池按 active 过滤绘制，高能倍率只换贴图不换次数', () 
   assert.equal(h.mainCtx.counters.drawImage - baseline2, 5);
 });
 
-test('瞄准预测按段计数 blit 圆点', () => {
+test('瞄准预测：待发球外晕 + 渐隐圆点 + 命中点准星光环', () => {
   const h = createHarness();
   h.renderFrame();
   const baseline = h.mainCtx.counters.drawImage;
   h.renderFrame({ snapshot: { aim: makeAim(3, 2), phase: 'READY_AIM' } });
-  // 基础 3 + 首段 3 圆点 + 次段 2 圆点
-  assert.equal(h.mainCtx.counters.drawImage - baseline, 8);
+  // 基础 3 + 待发球外晕 1 + 首段 3 圆点 + 次段 2 圆点 + 命中点准星 1
+  assert.equal(h.mainCtx.counters.drawImage - baseline, 10);
+  // 圆点不再盖住待发球：发球口 20px 内的采样点被跳过
+  const aim = makeAim(3, 0);
+  aim.firstSegment[0] = { x: aim.originX, y: aim.originY - 4, alpha: 1 };
+  const before = h.mainCtx.counters.drawImage;
+  h.renderFrame({ snapshot: { aim, phase: 'READY_AIM' } });
+  // 基础 3 + 外晕 1 + 圆点（3 个里跳过 1 个 → 2）+ 准星 1
+  assert.equal(h.mainCtx.counters.drawImage - before, 7);
+});
+
+test('冲击波光环：定长池 1 环 1 次缩放 blit，消散后回到基线', () => {
+  const h = createHarness();
+  h.renderFrame();
+  const baseline = h.mainCtx.counters.drawImage;
+  h.renderer.spawnRing(360, 600, 0, 10, 120, 0.3);
+  h.renderFrame();
+  assert.equal(h.mainCtx.counters.drawImage - baseline, 4); // 基础 3 + 1 环
+  assert.equal(h.renderer.hasActiveEffects(), true);
+  // 推进 0.5s（30 帧）后光环消散
+  for (let i = 0; i < 30; i += 1) {
+    h.renderer.render({ engineState: makeSnapshot(), dirtyBricks: [], fullRebuildBricks: false }, 1 / 60);
+  }
+  const after = h.mainCtx.counters.drawImage;
+  h.renderFrame();
+  assert.equal(h.mainCtx.counters.drawImage - after, 3);
+  assert.equal(h.renderer.hasActiveEffects(), false);
+});
+
+test('闪白罩层：8×8 纯白贴图拉伸到全屏，不改变全屏离屏层 blit 口径', () => {
+  const h = createHarness();
+  h.renderFrame();
+  const baseline = h.mainCtx.counters.drawImage;
+  h.renderer.triggerFlash(0.4, 200);
+  h.renderFrame();
+  assert.equal(h.mainCtx.counters.drawImage - baseline, 4); // 基础 3 + 闪白 1
+  // 闪白贴图源宽 8（不是逻辑舞台宽），因此不污染「全屏离屏层恰 2 次 blit」的口径
+  const flashSources = h.mainCtx.drawImageSources.filter((src) => src.width === 8 && src.height === 8);
+  assert.equal(flashSources.length, 1);
+  assert.equal(h.renderer.getDebugCounters().mainThreadArcCalls, 0);
+});
+
+test('连击脉冲：combo 增长时用预烘焙字形贴图拼出 ×N，零字符串分配', () => {
+  const h = createHarness();
+  h.renderFrame({ snapshot: { combo: 0 } });
+  const baseline = h.mainCtx.counters.drawImage;
+  h.renderFrame({ snapshot: { combo: 15 } });
+  // 基础 3 + 「×」1 + 两位数字 2
+  assert.equal(h.mainCtx.counters.drawImage - baseline, 6);
+  assert.equal(h.renderer.hasActiveEffects(), true);
+  assert.equal(h.mainCtx.counters.arc, 0);
+});
+
+test('2.5D 立体砖块：多血砖在离屏砖层画血条分段 / 护甲，主画布 blit 口径不变', () => {
+  const h = createHarness([
+    [10, 5, makeNormalCell(1, 0)],
+    [11, 5, { role: 'NORMAL', hp: 2, maxHp: 2, colorIndex: 2 }],
+    [12, 5, { role: 'NORMAL', hp: 2, maxHp: 3, colorIndex: 3 }],
+    [13, 5, makeSteelCell()],
+  ]);
+  h.renderFrame();
+  const counters = h.renderer.getDebugCounters();
+  assert.equal(counters.brickLayerBlits, 1);
+  assert.equal(counters.brickLayerRebuilds, 1);
+  assert.equal(h.mainCtx.counters.arc, 0);
+  assert.equal(h.mainCtx.counters.createLinearGradient, 0);
+  // 砖层（离屏）上确实画了立体面贴图 + 血条分段
+  const brickCanvas = h.adapter.canvases.find((c) => c.width === WORLD_WIDTH && c.height === WORLD_HEIGHT);
+  assert.ok(brickCanvas);
+  assert.ok(brickCanvas.ctx.counters.drawImage >= 4, '砖块立体面贴图未绘制');
+  assert.ok(brickCanvas.ctx.counters.fillRect > 0, '血条分段 / 护甲边未绘制');
 });
 
 test('粒子：未知颜色回退色板 0，数量夹在 2~3，生命周期结束自动停绘', () => {

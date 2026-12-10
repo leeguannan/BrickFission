@@ -55,6 +55,9 @@ export class Mock2DCtx {
   globalCompositeOperation = 'source-over';
   lineCap: CanvasLineCap = 'butt';
   lineJoin: CanvasLineJoin = 'miter';
+  /** 烘焙期用到的阴影属性（主循环内严禁使用，这里仅为离屏烘焙提供兼容）。 */
+  shadowColor = '#000000';
+  shadowBlur = 0;
 
   drawImage(src: unknown, ..._rest: number[]): void {
     this.counters.drawImage++;
@@ -65,6 +68,14 @@ export class Mock2DCtx {
   }
   arcTo(..._args: number[]): void {}
   quadraticCurveTo(..._args: number[]): void {}
+  rotate(..._args: number[]): void {}
+  measureText(text: string): { width: number } {
+    // 烘焙单词贴图时需要估算宽度；mock 按字符数给一个稳定近似值
+    return { width: text.length * 12 };
+  }
+  strokeText(text: string, x: number, y: number): void {
+    this.textCalls.push({ text, x, y });
+  }
   beginPath(): void {
     this.counters.beginPath++;
   }

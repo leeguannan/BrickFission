@@ -5,7 +5,8 @@
  * `main.ts` 只面对语义方法。遵守 docs/04 红线：
  * 游戏 UI 禁止动态代码执行与字符串注入式 DOM 写入，弹窗按钮一律 createElement。
  */
-import { PADDLE_SKIN_IDS } from '../game/render/SkinRegistry.js';
+import { PADDLE_SKIN_IDS, SkinRegistry } from '../game/render/SkinRegistry.js';
+import { rogueBadgeFor } from '../game/render/rogueBadges.js';
 
 export interface HudCallbacks {
   onSpeedCycle(): void;
@@ -61,6 +62,12 @@ export class HudController {
   private lastOrangeCount: number | null = null;
   private lastCoins: number | null = null;
   private readonly levelNo: HTMLElement;
+  private readonly levelName: HTMLElement;
+  private readonly comboPulse: HTMLElement;
+  private readonly skins = new SkinRegistry();
+  /** 连击脉冲：上一次写入的连击数与隐藏定时器。 */
+  private lastCombo = 0;
+  private comboTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly btnBlue: HTMLButtonElement;
   private readonly btnOrange: HTMLButtonElement;
   private readonly blueCount: HTMLElement;
@@ -105,6 +112,8 @@ export class HudController {
     this.btnSound = $<HTMLButtonElement>('btn-sound');
     this.btnPause = $<HTMLButtonElement>('btn-pause');
     this.levelNo = $('level-no');
+    this.levelName = $('level-name');
+    this.comboPulse = $('combo-pulse');
     this.btnBlue = $<HTMLButtonElement>('btn-skill-blue');
     this.btnOrange = $<HTMLButtonElement>('btn-skill-orange');
     this.blueCount = $('skill-blue-count');
@@ -187,6 +196,31 @@ export class HudController {
 
   setLevelNo(no: number): void {
     this.levelNo.textContent = String(no).padStart(2, '0');
+  }
+
+  /** 顶栏关卡名（与关卡序号拼成「第 01 关 · 蝴蝶」徽标）。 */
+  setLevelName(name: string): void {
+    if (this.levelName.textContent === name) return;
+    this.levelName.textContent = name;
+  }
+
+  /**
+   * 街机连击脉冲（舞台中下侧，不挡砖阵与挡板）。
+   *
+   * 只有连击**增长**且达到 5 才打出 `×N`；数值未变时不触碰 DOM。
+   */
+  setCombo(combo: number): void {
+    if (combo === this.lastCombo) return;
+    const increased = combo > this.lastCombo;
+    this.lastCombo = combo;
+    if (!increased || combo < 5) return;
+    this.comboPulse.textContent = `×${combo}`;
+    this.comboPulse.classList.add('show');
+    if (this.comboTimer !== null) clearTimeout(this.comboTimer);
+    this.comboTimer = setTimeout(() => {
+      this.comboPulse.classList.remove('show');
+      this.comboTimer = null;
+    }, 650);
   }
 
   setSpeedLabel(multiplier: 1 | 2 | 3): void {
@@ -304,17 +338,35 @@ export class HudController {
   showRogueChoice(cards: readonly RogueCard[], onPick: (id: string) => void): void {
     this.rogueCards.replaceChildren();
     for (const card of cards) {
+      const badge = rogueBadgeFor(card.id);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rogue-card';
       btn.dataset.buffId = card.id;
+
+      const icon = document.createElement('span');
+      icon.className = 'rogue-badge';
+      icon.style.background = badge.color;
+      icon.textContent = badge.tag.slice(0, 1);
+
+      const head = document.createElement('span');
+      head.className = 'rogue-card-head';
       const name = document.createElement('span');
       name.className = 'rogue-card-name';
       name.textContent = card.name;
+      const tag = document.createElement('span');
+      tag.className = 'rogue-tag';
+      tag.style.background = badge.color;
+      tag.textContent = badge.tag;
+      head.appendChild(name);
+      head.appendChild(tag);
+
       const desc = document.createElement('span');
       desc.className = 'rogue-card-desc';
       desc.textContent = card.description;
-      btn.appendChild(name);
+
+      btn.appendChild(icon);
+      btn.appendChild(head);
       btn.appendChild(desc);
       btn.addEventListener('click', () => {
         this.hideRogueChoice();
@@ -370,12 +422,19 @@ export class HudController {
    *   - 未解锁且金币足够 → 金币解锁（扣币后永久拥有）；
    *   - 未解锁且金币不足 → 可观看激励广告免费试用 1 局（试用不写入存档）。
    */
-  showSkinShop(entries: readonly SkinShopEntry[], actions: SkinShopActions): void {
+  showSkinShop(entries: readonly SkinShopEntry[], shopActions: SkinShopActions): void {
+    const title = document.createElement('h2');
+    title.className = 'shop-title';
+    title.textContent = '皮肤商店';
+
     const list = document.createElement('div');
     list.className = 'shop-list';
     for (const entry of entries) {
       const row = document.createElement('div');
       row.className = 'shop-row';
+
+      // 直接预览绘制出该款挡板皮肤缩略样式
+      row.appendChild(this.makeSkinPreview(entry.id));
 
       const name = document.createElement('span');
       name.className = 'shop-name';
@@ -389,6 +448,9 @@ export class HudController {
         : `${entry.price} 金币`;
       row.appendChild(price);
 
+      const actions = document.createElement('div');
+      actions.className = 'shop-actions';
+
       if (entry.unlocked) {
         const equip = document.createElement('button');
         equip.type = 'button';
@@ -396,9 +458,9 @@ export class HudController {
         equip.textContent = entry.equipped ? '使用中' : '装备';
         equip.addEventListener('click', () => {
           this.hideSkinShop();
-          actions.onEquip(entry.id);
+          shopActions.onEquip(entry.id);
         });
-        row.appendChild(equip);
+        actions.appendChild(equip);
       } else {
         const unlock = document.createElement('button');
         unlock.type = 'button';
@@ -406,9 +468,9 @@ export class HudController {
         unlock.textContent = `解锁 ${entry.price}`;
         unlock.addEventListener('click', () => {
           this.hideSkinShop();
-          actions.onUnlock(entry.id);
+          shopActions.onUnlock(entry.id);
         });
-        row.appendChild(unlock);
+        actions.appendChild(unlock);
 
         if (entry.canTrial) {
           const trial = document.createElement('button');
@@ -417,11 +479,12 @@ export class HudController {
           trial.textContent = '看激励试用';
           trial.addEventListener('click', () => {
             this.hideSkinShop();
-            actions.onTrial(entry.id);
+            shopActions.onTrial(entry.id);
           });
-          row.appendChild(trial);
+          actions.appendChild(trial);
         }
       }
+      row.appendChild(actions);
       list.appendChild(row);
     }
 
@@ -431,11 +494,25 @@ export class HudController {
     close.textContent = '关闭';
     close.addEventListener('click', () => {
       this.hideSkinShop();
-      actions.onClose();
+      shopActions.onClose();
     });
 
-    this.shopPanel.replaceChildren(list, close);
+    this.shopPanel.replaceChildren(title, list, close);
     this.shopPanel.classList.remove('hidden');
+  }
+
+  /** 用 SkinRegistry 在小画布上直接画出该款挡板皮肤缩略预览。 */
+  private makeSkinPreview(skinId: string): HTMLCanvasElement {
+    const canvas = document.createElement('canvas');
+    canvas.className = 'shop-preview';
+    canvas.width = 232;
+    canvas.height = 36;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.setTransform(2, 0, 0, 2, 0, 0);
+      this.skins.get(skinId).draw(ctx, 116, 18);
+    }
+    return canvas;
   }
 
   hideSkinShop(): void {

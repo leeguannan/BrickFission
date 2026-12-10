@@ -9,6 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ARENA_TOP } from '../../core/constants.js';
 import {
   CAPSULE_CLEARANCE,
   CAPSULE_ZONE_HEIGHT,
@@ -16,6 +17,7 @@ import {
   CanvasHitTester,
   buildHudRegions,
   buildModalRegions,
+  buildLevelSelectRegions,
   buildRogueRegions,
   buildShopRegions,
   bossBarRect,
@@ -23,6 +25,9 @@ import {
   computeHudLayout,
   feverBarRect,
   hudActionRowTop,
+  hudBottomEdge,
+  hudMaxBottom,
+  hudTopBar,
   mapDeviceLengthToLogical,
   mapDeviceRectToLogical,
   mapDeviceYToLogical,
@@ -162,11 +167,33 @@ test('命中区 · 皮肤商店 3 行各自一个动作按钮且互不重叠', (
   assert.deepEqual(result.forbidden, []);
 });
 
-test('命中区 · 顶部安全区越大，Fever 条与按钮行整体下移', () => {
-  const small = computeHudLayout({ safeAreaTop: 90 });
-  const large = computeHudLayout({ safeAreaTop: 110 });
-  assert.ok(hudActionRowTop(large) > hudActionRowTop(small));
-  assert.ok(feverBarRect(large).y > feverBarRect(small).y);
+test('命中区 · 顶栏永不压砖区：安全区再大，下沿也停在 ARENA_TOP 之上', () => {
+  for (const safeAreaTop of [0, 60, 90, 110, 200]) {
+    const layout = computeHudLayout({ safeAreaTop });
+    assert.ok(
+      hudBottomEdge(layout) <= hudMaxBottom() + 1e-6,
+      `safeAreaTop=${safeAreaTop} 时顶栏下沿 ${hudBottomEdge(layout)} 压到了砖区`,
+    );
+    assert.ok(feverBarRect(layout).y + feverBarRect(layout).height <= hudMaxBottom() + 1e-6);
+  }
+  // 安全区很小的时候顶栏贴舞台顶部（不越出画布）
+  assert.ok(hudActionRowTop(computeHudLayout({ safeAreaTop: 0 })) >= 0);
+  // 真实胶囊把安全区抬高后，顶栏依然被夹在砖区之上
+  const capsule = { x: 560, y: 60, width: 150, height: 56 };
+  const layout = computeHudLayout({ safeAreaTop: 40, capsuleRect: capsule });
+  assert.ok(hudBottomEdge(layout) <= hudMaxBottom() + 1e-6);
+  assert.deepEqual(new CanvasHitTester(layout).validate().forbidden, []);
+});
+
+test('命中区 · 顶栏按钮组右对齐到胶囊左侧，绝不压胶囊', () => {
+  const capsule = { x: 560, y: 20, width: 150, height: 60 };
+  const layout = computeHudLayout({ safeAreaTop: 30, capsuleRect: capsule });
+  const bar = hudTopBar(layout);
+  assert.ok(bar.shop.x + bar.shop.width <= capsule.x, '商店按钮压到了胶囊');
+  assert.ok(bar.pause.x >= bar.info.x);
+  const tester = new CanvasHitTester(layout);
+  assert.deepEqual(tester.validate().forbidden, []);
+  assert.deepEqual(tester.validate().overlaps, []);
 });
 
 test('命中区 · 底部安全区越大，技能按钮越靠上', () => {
@@ -228,11 +255,14 @@ test('胶囊避让 · 长屏机型（393×852）下顶部按钮行落在真实�
   assert.deepEqual(tester.validate().overlaps, []);
 });
 
-test('胶囊避让 · 安全区被自动抬高到胶囊底边之下', () => {
+test('胶囊避让 · 安全区被自动抬高到胶囊底边之下，顶栏仍夹在砖区之上', () => {
   const capsule = { x: 520, y: 20, width: 160, height: 60 };
   const layout = computeHudLayout({ safeAreaTop: 30, capsuleRect: capsule });
   assert.equal(layout.safeAreaTop, capsule.y + capsule.height + CAPSULE_CLEARANCE);
-  assert.ok(hudActionRowTop(layout) > capsule.y + capsule.height);
+  // 顶栏宁可与胶囊同高带（按钮排在胶囊左侧），也绝不压到砖区。
+  assert.ok(hudBottomEdge(layout) <= hudMaxBottom() + 1e-6);
+  assert.ok(hudMaxBottom() <= ARENA_TOP);
+  assert.deepEqual(new CanvasHitTester(layout).validate().forbidden, []);
 });
 
 test('胶囊避让 · 未提供真实胶囊时回退到保守估计矩形', () => {
@@ -299,13 +329,45 @@ test('Step 3 命中区 · 三选一卡片热区与 HUD 常驻区不重叠', () =
   assert.deepEqual(result.overlaps, []);
 });
 
-test('Step 3 命中区 · Boss 血条位于 Fever 条之下且不落入胶囊区', () => {
+test('Step 3 命中区 · Boss 血条与 Fever 轨共用槽位且不压砖区', () => {
   const tester = new CanvasHitTester({ safeAreaTop: 100 });
   const bar = bossBarRect(tester.layout);
   const fever = feverBarRect(tester.layout);
-  assert.ok(bar.y >= fever.y + fever.height);
+  // 同一槽位：Boss 关用它顶替 Fever 轨，绝不额外下探到砖区。
+  assert.ok(Math.abs(bar.x - fever.x) < 1e-6);
+  assert.equal(bar.y, fever.y);
+  assert.ok(bar.y + bar.height <= hudMaxBottom() + 1e-6);
   assert.ok(bar.x > 0 && bar.width > 0);
   assert.ok(!rectsOverlap(bar, tester.capsule));
+});
+
+/* ------------------------------------------------------------------ */
+/* 选关面板：分页 + 关卡瓷砖命中区                                      */
+/* ------------------------------------------------------------------ */
+
+test('选关 · 命中区含关闭 / 两个分页 / 每块关卡瓷砖', () => {
+  const layout = computeHudLayout({ safeAreaTop: 100 });
+  const indexes = Array.from({ length: 20 }, (_, i) => i);
+  const regions = buildLevelSelectRegions(layout, indexes);
+  const ids = regions.map((r) => r.id);
+  assert.ok(ids.includes('level.close'));
+  assert.ok(ids.includes('level.tab.classic'));
+  assert.ok(ids.includes('level.tab.step3'));
+  assert.equal(ids.filter((id) => id.startsWith('level.pick.')).length, 20);
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  tester.setOverlay(regions);
+  assert.deepEqual(tester.validate().overlaps, []);
+  assert.deepEqual(tester.validate().forbidden, []);
+});
+
+test('选关 · 点击瓷砖返回对应 level.pick 命中区', () => {
+  const layout = computeHudLayout({ safeAreaTop: 100 });
+  const regions = buildLevelSelectRegions(layout, [0, 1, 2]);
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  tester.setOverlay(regions);
+  const tile = regions.find((r) => r.id === 'level.pick.2');
+  assert.ok(tile);
+  assert.equal(tester.hitTest(tile.x + tile.width / 2, tile.y + tile.height / 2)?.id, 'level.pick.2');
 });
 
 test('Step 3 命中区 · 点击三选一卡片返回 rogue 热区，未命中返回 null', () => {

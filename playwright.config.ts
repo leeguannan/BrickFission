@@ -1,7 +1,7 @@
 /**
  * 《碎砖大裂变》(Brick Fission) — Playwright 端到端测试配置
  *
- * 自动拉起 Vite dev server（127.0.0.1:5173），用 Chromium headless 跑
+ * 自动拉起 Vite dev server（127.0.0.1:45173），用 Chromium headless 跑
  * `tests/e2e/game.spec.ts` 的 5 条端到端链路。
  *
  * 本地运行需要指定浏览器目录（沙箱环境不能写用户缓存）：
@@ -10,7 +10,12 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const HOST = '127.0.0.1';
-const PORT = 5173;
+/**
+ * 端口刻意避开 Vite 默认的 5173：本机若有其它 Vite 实例占用 5173，
+ * `reuseExistingServer` 会让 Playwright 直接复用「别人的服务」，
+ * 跑出来的 E2E 结果与当前代码无关（误报）。用不易冲突的端口 + 不复用。
+ */
+const PORT = 45173;
 const BASE_URL = `http://${HOST}:${PORT}`;
 
 export default defineConfig({
@@ -51,7 +56,8 @@ export default defineConfig({
   webServer: {
     command: `npx vite --host ${HOST} --port ${PORT} --strictPort`,
     url: BASE_URL,
-    reuseExistingServer: !process.env['CI'],
+    // 永远自己拉服务：复用本机已有实例会让 E2E 跑在别的代码上。
+    reuseExistingServer: false,
     timeout: 120_000,
     stdout: 'ignore',
     stderr: 'pipe',

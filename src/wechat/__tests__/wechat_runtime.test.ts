@@ -639,7 +639,8 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     assert.equal(app.hitTest(actionX, actionY), 'modal.action.1');
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
-    assert.equal(app.currentModalTitle, '选关');
+    assert.equal(app.currentLevelSelectVisible, true);
+    assert.equal(app.currentModalTitle, '');
     app.stop();
   });
 
@@ -1056,7 +1057,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     client = toClient(actionX, levelsY);
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
-    assert.equal(app.currentModalTitle, '选关');
+    assert.equal(app.currentLevelSelectVisible, true);
     app.stop();
   });
 
