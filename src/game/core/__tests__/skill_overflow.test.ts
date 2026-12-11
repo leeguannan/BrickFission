@@ -157,21 +157,32 @@ test('skill：蓝标连发一次发射 5 球并消耗 1 个蓝标，库存耗尽
   assert.equal(again.spawnedCount, 0);
 });
 
-test('skill：每击碎 SKILL_CHARGE_EVERY_BRICKS 块砖交替奖励 +1 蓝标 / +1 橙标', () => {
+test('skill：技能库存不再随击碎砖块自动充能（改为局内掉落）', () => {
   const engine = buildEngine();
   assert.equal(engine.skillInventory.multiLaunchCount, 1);
   assert.equal(engine.skillInventory.tripleSplitCount, 2);
 
-  for (let i = 0; i < SKILL_CHARGE_EVERY_BRICKS; i++) engine.onBrickDestroyed(0, 0);
-  assert.equal(engine.skillInventory.multiLaunchCount, 2, '第 1 次充能应奖励蓝标');
+  for (let i = 0; i < SKILL_CHARGE_EVERY_BRICKS * 2; i++) engine.onBrickDestroyed(0, 0);
+  assert.equal(engine.skillInventory.multiLaunchCount, 1, '未开启掉落时不应自动充能');
   assert.equal(engine.skillInventory.tripleSplitCount, 2);
 
-  for (let i = 0; i < SKILL_CHARGE_EVERY_BRICKS; i++) engine.onBrickDestroyed(0, 0);
-  assert.equal(engine.skillInventory.tripleSplitCount, 3, '第 2 次充能应奖励橙标');
-  assert.equal(engine.skillInventory.multiLaunchCount, 2);
-
   const granted = engine.drainEvents().filter((e) => e.type === 'SKILL_GRANTED');
-  assert.equal(granted.length, 2);
+  assert.equal(granted.length, 0);
+});
+
+test('drops：开启掉落后，每击碎 SKILL_CHARGE_EVERY_BRICKS 块砖必掉一个奖励胶囊', () => {
+  const level = levelWith([[41, 37, makeNormalCell(1, 0)]], 'drop-pity-level');
+  level.mechanics = { drops: { chance: 0.0001, penaltyRatio: 0 } };
+  const engine = new GameEngine({ level, rng: () => 0.5 });
+
+  for (let i = 0; i < SKILL_CHARGE_EVERY_BRICKS - 1; i++) engine.onBrickDestroyed(0, 0);
+  assert.equal(engine.dropSnapshot.activeCapsuleCount, 0, '保底前不应有胶囊');
+
+  engine.onBrickDestroyed(0, 0);
+  assert.equal(engine.dropSnapshot.activeCapsuleCount, 1, '保底应生成一个胶囊');
+  const spawned = engine.drainEvents().filter((e) => e.type === 'DROP_SPAWNED');
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0]?.type === 'DROP_SPAWNED' ? spawned[0].kind : '', 'REWARD');
 });
 
 test('skill：READY_AIM 阶段蓝标可开局铺场，发射后转入 PLAYING', () => {

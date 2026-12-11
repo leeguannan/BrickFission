@@ -21,6 +21,8 @@ export class WebAudioEngine implements IAudioEngine {
   private limiter: AudioLimiter | null = null;
   private sfx: ProceduralSFX | null = null;
   private bgm: AdaptiveBGM | null = null;
+  /** 背景音乐独立静音状态（解锁前设置也生效）。 */
+  private musicMuted = false;
 
   /**
    * AudioContext 工厂注入位。
@@ -67,6 +69,7 @@ export class WebAudioEngine implements IAudioEngine {
       limiter.setMuted(this.muted);
       limiter.setPaused(this.paused);
       this.bgm.setIntensity(this.lastActiveBalls, this.lastSpeed);
+      this.bgm.setMusicMuted(this.musicMuted);
       this.bgm.start();
       if (this.isResumable(ctx)) {
         try {
@@ -87,6 +90,11 @@ export class WebAudioEngine implements IAudioEngine {
   setMuted(muted: boolean): void {
     this.muted = muted;
     this.limiter?.setMuted(muted);
+  }
+
+  setMusicMuted(muted: boolean): void {
+    this.musicMuted = muted;
+    this.bgm?.setMusicMuted(muted);
   }
 
   setPaused(paused: boolean): void {

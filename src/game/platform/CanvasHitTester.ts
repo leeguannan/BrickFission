@@ -8,6 +8,9 @@
  *     否则会构成诱导点击违规；
  *   - 顶部 HUD **永不压挡砖区**：`hudBottomEdge(layout) <= ARENA_TOP - ARENA_CLEARANCE`
  *     是硬约束（单测与 `validate()` 都会检查）。
+ *   - 局内掉落道具的「效果徽章行」是**纯展示**元素（不可点击、无命中区）：
+ *     它只在「本关开启掉落」时于顶栏块内预留一行空间，因此整块 HUD 的下沿
+ *     依旧停在砖阵上方。
  *
  * 设计约束：
  *   1. **零 DOM**：本模块不引用 window / document / navigator，可直接进微信小游戏包；
@@ -16,7 +19,8 @@
  *   3. **单一真相源**：绘制层 `CanvasHudRenderer` 直接复用本模块导出的布局函数，
  *     保证「画的」和「点的」永远一致。
  */
-import { ARENA_TOP } from '../core/constants.js';
+import { ARENA_TOP, WORLD_WIDTH } from '../core/constants.js';
+import { LEVEL_TAB_COUNT } from '../levels/chapters.js';
 
 /* ------------------------------------------------------------------ */
 /* 基础类型                                                            */
@@ -31,7 +35,15 @@ export interface HudRect {
 }
 
 /** 命中区类别。 */
-export type HudRegionKind = 'hud' | 'modal' | 'shop' | 'rogue' | 'level';
+export type HudRegionKind =
+  | 'hud'
+  | 'modal'
+  | 'shop'
+  | 'rogue'
+  | 'level'
+  | 'title'
+  | 'settings'
+  | 'info';
 
 /** 带标识的命中区。 */
 export interface HudHitRegion extends HudRect {
@@ -58,6 +70,13 @@ export interface HudLayout {
    * 为 null 时回退到 {@link CAPSULE_ZONE_WIDTH} / {@link CAPSULE_ZONE_HEIGHT} 的保守估计。
    */
   capsuleRect: HudRect | null;
+  /**
+   * 本关是否开启「局内掉落道具」。
+   *
+   * 开启时顶栏块里会多出一行**效果徽章行**（纯展示，不可点击），
+   * 整块 HUD 的下沿依旧被夹在砖阵上方。
+   */
+  dropBadges: boolean;
 }
 
 /* ------------------------------------------------------------------ */
@@ -95,6 +114,8 @@ export const CAPSULE_CLEARANCE = 8;
 /** 顶部图标按钮宽度与间距。 */
 export const TOP_BUTTON_WIDTH = 48;
 export const TOP_BUTTON_GAP = 6;
+/** 顶部图标按钮数量（暂停 / 倍速 / 皮肤 / 设置）。 */
+export const TOP_BUTTON_COUNT = 4;
 /** 金币胶囊宽度。 */
 export const COIN_CHIP_WIDTH = 92;
 
@@ -105,15 +126,20 @@ export const FEVER_BAR_GAP = 5;
 export const BOSS_BAR_HEIGHT = 12;
 export const BOSS_BAR_GAP = 5;
 
-/** 底部技能按钮尺寸与位置。 */
-export const SKILL_BUTTON_SIZE = 88;
-export const SKILL_BUTTON_LEFT_CENTER = 92;
-export const SKILL_BUTTON_RIGHT_CENTER = 212;
-/** 技能按钮圆心到画布底部的距离（无 Banner、无底部安全区时）。 */
-export const SKILL_BUTTON_BOTTOM_OFFSET = 120;
-/** 底部右侧小按钮（音效）尺寸与中心距右边距。 */
-export const SIDE_BUTTON_SIZE = 56;
-export const SIDE_BUTTON_RIGHT_CENTER = 64;
+/* 局内掉落道具：效果徽章行（纯展示，无命中区） */
+
+/** 效果徽章行高度（图标 + 名称 + 层数 + 剩余时间进度条）。 */
+export const DROP_BADGE_ROW_HEIGHT = 26;
+/** 效果徽章行与上方顶栏 / 下方能量轨之间的间距。 */
+export const DROP_BADGE_ROW_GAP = 4;
+/** 单个效果徽章的宽度。 */
+export const DROP_BADGE_WIDTH = 104;
+/** 效果徽章之间的间距。 */
+export const DROP_BADGE_GAP = 6;
+/** 同时显示的徽章上限（超出的用「+N」汇总徽章收尾）。 */
+export const DROP_BADGE_MAX = 5;
+/** 「+N」汇总徽章的宽度。 */
+export const DROP_BADGE_OVERFLOW_WIDTH = 44;
 
 /** 通用弹窗面板。 */
 export const MODAL_PANEL: HudRect = { x: 56, y: 340, width: 608, height: 560 };
@@ -150,26 +176,143 @@ export const ROGUE_CARD_TOP_OFFSET = 120;
 /** 卡片宽度（相对面板左右各留 24px）。 */
 export const ROGUE_CARD_WIDTH = 560;
 
-/* 选关面板（经典 20 关 / Step 3 挑战关 分页） */
+/* 选关面板（4 个章节页签 + 试炼页签） */
 
 /** 选关面板。 */
-export const LEVEL_PANEL: HudRect = { x: 40, y: 300, width: 640, height: 660 };
+export const LEVEL_PANEL: HudRect = { x: 40, y: 372, width: 640, height: 500 };
 export const LEVEL_CLOSE_SIZE = { width: 56, height: 48 };
-/** 分页切换按钮。 */
-export const LEVEL_TAB_WIDTH = 280;
+/** 分页切换按钮（5 个页签：4 章 + 试炼）。 */
+export const LEVEL_TAB_WIDTH = 112;
 export const LEVEL_TAB_HEIGHT = 52;
-export const LEVEL_TAB_GAP = 16;
+export const LEVEL_TAB_GAP = 10;
 export const LEVEL_TAB_TOP_OFFSET = 92;
 /** 当前关卡信息卡。 */
 export const LEVEL_INFO_TOP_OFFSET = 164;
 export const LEVEL_INFO_HEIGHT = 96;
-/** 关卡瓷砖网格（5 列 × 4 行 = 20 关）。 */
+/** 关卡瓷砖网格（5 列 × 2 行 = 每章 10 关）。 */
 export const LEVEL_GRID_TOP_OFFSET = 284;
-export const LEVEL_TILE_WIDTH = 108;
-export const LEVEL_TILE_HEIGHT = 60;
-export const LEVEL_TILE_GAP = 10;
+export const LEVEL_TILE_WIDTH = 112;
+export const LEVEL_TILE_HEIGHT = 76;
+export const LEVEL_TILE_GAP = 12;
 export const LEVEL_GRID_COLS = 5;
-export const LEVEL_GRID_ROWS = 4;
+export const LEVEL_GRID_ROWS = 2;
+
+/* 结算弹窗（带星级） */
+
+/**
+ * 结算弹窗的动作按钮起始偏移。
+ *
+ * 普通弹窗的正文只有两行（`MODAL_ACTION_TOP_OFFSET = 160`），
+ * 结算弹窗要多放一行星级 + 三行成绩 / 金币明细，因此动作按钮整体下移：
+ * `252 + 3 × 76 + 2 × 24 = 528 ≤ 560`（面板高度），三个按钮仍不溢出。
+ */
+export const MODAL_RESULT_ACTION_TOP_OFFSET = 252;
+
+/* 标题页（品牌时刻：徽标 + 主标题 + 开始 / 选关 / 商店 + 统计条） */
+
+/** 品牌小徽标（BRICK FISSION 胶囊）。 */
+export const TITLE_BADGE_RECT: HudRect = { x: 240, y: 232, width: 240, height: 36 };
+/** 主标题「碎砖大裂变」的烘焙贴图区域。 */
+export const TITLE_LOGO_RECT: HudRect = { x: 90, y: 286, width: 540, height: 140 };
+/** 副标题基线。 */
+export const TITLE_SUBTITLE_Y = 452;
+/** 主按钮「开始游戏」。 */
+export const TITLE_START_BUTTON: HudRect = { x: 110, y: 600, width: 500, height: 112 };
+/** 次按钮（「选择关卡」「皮肤商店」）。 */
+export const TITLE_SECONDARY_TOP = 740;
+export const TITLE_SECONDARY_WIDTH = 240;
+export const TITLE_SECONDARY_HEIGHT = 76;
+export const TITLE_SECONDARY_GAP = 20;
+/** 底部统计条（星级 / 金币，非交互）。 */
+export const TITLE_STATS_RECT: HudRect = { x: 150, y: 852, width: 420, height: 64 };
+/** 标题页设置按钮边长（落在左上角，天然避开右上角胶囊）。 */
+export const TITLE_SETTINGS_SIZE = 56;
+
+/* 设置面板（音效 / 音乐 / 震动 + 隐私政策 / 联系客服 / 重看引导 + 返回） */
+
+/**
+ * 设置面板。
+ *
+ * 面板高度按「3 行开关 + 3 行入口 + 1 个返回按钮」重新计算：
+ * `96 + 3×80 + 2×8 + 12 + 3×64 + 2×8 + 26 + 76 + 26 = 700`，
+ * 底边 `240 + 700 = 940`，既不溢出画布（1280）也不落进底部 Banner 禁区（1180）。
+ */
+export const SETTINGS_PANEL: HudRect = { x: 56, y: 240, width: 608, height: 700 };
+export const SETTINGS_CLOSE_SIZE = { width: 56, height: 48 };
+/** 设置开关行（图标 + 名称 + 说明 + 开关）高度。 */
+export const SETTINGS_ROW_HEIGHT = 80;
+export const SETTINGS_ROW_GAP = 8;
+/** 开关行顶部相对面板的偏移。 */
+export const SETTINGS_ROW_TOP_OFFSET = 96;
+/** 开关行数量（音效 / 音乐 / 震动）。 */
+export const SETTINGS_TOGGLE_ROW_COUNT = 3;
+/** 入口行（隐私政策 / 联系客服 / 重看引导）高度：没有开关，矮一点。 */
+export const SETTINGS_LINK_ROW_HEIGHT = 64;
+export const SETTINGS_LINK_ROW_GAP = 8;
+/** 入口行顶部相对面板的偏移。 */
+export const SETTINGS_LINK_ROW_TOP_OFFSET = 364;
+/** 开关按钮。 */
+export const SETTINGS_TOGGLE_WIDTH = 96;
+export const SETTINGS_TOGGLE_HEIGHT = 48;
+/** 底部动作按钮（返回）。 */
+export const SETTINGS_ACTION_WIDTH = 428;
+export const SETTINGS_ACTION_HEIGHT = 76;
+export const SETTINGS_ACTION_TOP_OFFSET = 598;
+
+/* 隐私政策 / 帮助与反馈 等长文本弹窗 */
+
+/**
+ * 长文本弹窗面板（隐私政策、帮助与反馈）。
+ *
+ * 底边 `168 + 940 = 1108`：不溢出画布（1280），也不落进底部 Banner 禁区（1180）。
+ */
+export const INFO_PANEL: HudRect = { x: 56, y: 168, width: 608, height: 940 };
+export const INFO_CLOSE_SIZE = { width: 56, height: 48 };
+/** 标题下方的正文起始偏移（相对面板）。 */
+export const INFO_BODY_TOP_OFFSET = 100;
+/** 正文行距。 */
+export const INFO_BODY_LINE_HEIGHT = 30;
+/** 正文最多行数（超出部分不绘制，避免压住底部按钮）。 */
+export const INFO_BODY_MAX_LINES = 22;
+/** 正文左右留白。 */
+export const INFO_TEXT_PADDING = 28;
+/** 底部动作按钮（关闭）。 */
+export const INFO_ACTION_WIDTH = 428;
+export const INFO_ACTION_HEIGHT = 72;
+export const INFO_ACTION_TOP_OFFSET = 824;
+
+/* 新手引导提示条（非阻塞提示，纯展示、无命中区） */
+
+/**
+ * 新手引导提示条。
+ *
+ * 位置落在「砖阵下沿（780）~ 挡板（1090）」之间的空白带里：
+ * 不遮砖阵、不遮挡板，也不压顶栏（顶栏下沿 ≤ `ARENA_TOP - 10`）、
+ * 不碰右上角胶囊、不落进底部 Banner 禁区。
+ */
+export const TUTORIAL_HINT_WIDTH = 460;
+export const TUTORIAL_HINT_HEIGHT = 52;
+/** 提示条顶部（逻辑像素）。 */
+export const TUTORIAL_HINT_Y = 856;
+/** 提示条持续时间（秒）：到点自动消失，玩家可无视继续游戏。 */
+export const TUTORIAL_HINT_DURATION_SEC = 3.6;
+
+/** 新手引导提示条的矩形（纯展示，无命中区）。 */
+export function tutorialHintRect(): HudRect {
+  return {
+    x: Math.round((WORLD_WIDTH - TUTORIAL_HINT_WIDTH) / 2),
+    y: TUTORIAL_HINT_Y,
+    width: TUTORIAL_HINT_WIDTH,
+    height: TUTORIAL_HINT_HEIGHT,
+  };
+}
+
+/* 局内机制徽章（激光 / 护网 / 再生，与能量轨同一行、右对齐） */
+
+/** 单个机制徽章尺寸。 */
+export const MECHANIC_PILL_WIDTH = 92;
+export const MECHANIC_PILL_HEIGHT = 16;
+export const MECHANIC_PILL_GAP = 6;
 
 /* ------------------------------------------------------------------ */
 /* 布局计算                                                            */
@@ -183,6 +326,8 @@ export interface HudLayoutOptions {
   bannerVisible?: boolean;
   /** 胶囊按钮真实矩形（逻辑坐标，720×1280 坐标系内）。 */
   capsuleRect?: HudRect | null;
+  /** 本关是否开启局内掉落道具（开启时预留一行效果徽章空间）。 */
+  dropBadges?: boolean;
 }
 
 /**
@@ -201,15 +346,24 @@ export function computeHudLayout(options: HudLayoutOptions = {}): HudLayout {
   const safeAreaBottom = Math.max(0, options.safeAreaBottom ?? 0);
   const bannerVisible = options.bannerVisible ?? false;
   const capsuleRect = options.capsuleRect ?? null;
+  const dropBadges = options.dropBadges ?? false;
   if (capsuleRect) {
     safeAreaTop = Math.max(safeAreaTop, capsuleRect.y + capsuleRect.height + CAPSULE_CLEARANCE);
   }
-  return { width, height, safeAreaTop, safeAreaBottom, bannerVisible, capsuleRect };
+  return { width, height, safeAreaTop, safeAreaBottom, bannerVisible, capsuleRect, dropBadges };
 }
 
-/** 顶栏块（胶囊条 + 能量轨 / Boss 血条）的总高度。 */
-export function hudTopBlockHeight(): number {
-  return HUD_ACTION_ROW_HEIGHT + HUD_ROW_GAP + Math.max(FEVER_BAR_HEIGHT, BOSS_BAR_HEIGHT);
+/**
+ * 顶栏块（胶囊条 + 效果徽章行 + 能量轨 / Boss 血条）的总高度。
+ *
+ * 掉落道具关卡会多出一行效果徽章（纯展示），整块高度随之变高，
+ * 但顶栏仍会被 {@link hudActionRowTop} 夹在砖阵之上。
+ */
+export function hudTopBlockHeight(layout: HudLayout): number {
+  const badgeRow = layout.dropBadges ? DROP_BADGE_ROW_HEIGHT + DROP_BADGE_ROW_GAP : 0;
+  return (
+    HUD_ACTION_ROW_HEIGHT + HUD_ROW_GAP + badgeRow + Math.max(FEVER_BAR_HEIGHT, BOSS_BAR_HEIGHT)
+  );
 }
 
 /** 顶栏块允许的下沿（砖阵上方必须留出的最小通透区）。 */
@@ -225,7 +379,7 @@ export function hudMaxBottom(): number {
  * 把按钮全部排在胶囊左侧，也绝不压住第 1 排砖块。
  */
 export function hudActionRowTop(layout: HudLayout): number {
-  const maxTop = hudMaxBottom() - hudTopBlockHeight();
+  const maxTop = hudMaxBottom() - hudTopBlockHeight(layout);
   // 真实胶囊优先；宿主不支持探测时用保守估计（两者语义一致：都是「必须避开」）。
   const capsule = capsuleZone(layout);
   const preferred = Math.max(layout.safeAreaTop, capsule.y + capsule.height + CAPSULE_CLEARANCE);
@@ -241,7 +395,7 @@ export function hudActionRowTop(layout: HudLayout): number {
 /** 按钮组能否完整排在胶囊左侧（不能则必须落到胶囊下方）。 */
 function canSitLeftOfCapsule(layout: HudLayout): boolean {
   const capsule = capsuleZone(layout);
-  const minButtonsWidth = TOP_BUTTON_WIDTH * 3 + TOP_BUTTON_GAP * 2;
+  const minButtonsWidth = TOP_BUTTON_WIDTH * TOP_BUTTON_COUNT + TOP_BUTTON_GAP * (TOP_BUTTON_COUNT - 1);
   return capsule.x - CAPSULE_SIDE_CLEARANCE - HUD_HORIZONTAL_INSET >= minButtonsWidth;
 }
 
@@ -256,7 +410,10 @@ export function hudRowRight(layout: HudLayout): number {
   const bottom = top + HUD_ACTION_ROW_HEIGHT;
   const capsule = capsuleZone(layout);
   if (capsule.y < bottom && top < capsule.y + capsule.height) {
-    return Math.max(HUD_HORIZONTAL_INSET + TOP_BUTTON_WIDTH * 3 + TOP_BUTTON_GAP * 2, capsule.x - CAPSULE_SIDE_CLEARANCE);
+    return Math.max(
+      HUD_HORIZONTAL_INSET + TOP_BUTTON_WIDTH * TOP_BUTTON_COUNT + TOP_BUTTON_GAP * (TOP_BUTTON_COUNT - 1),
+      capsule.x - CAPSULE_SIDE_CLEARANCE,
+    );
   }
   return layout.width - HUD_HORIZONTAL_INSET;
 }
@@ -279,6 +436,8 @@ export interface HudTopBar {
   speed: HudRect;
   /** 皮肤商店按钮。 */
   shop: HudRect;
+  /** 设置按钮。 */
+  settings: HudRect;
 }
 
 /**
@@ -292,11 +451,12 @@ export function hudTopBar(layout: HudLayout): HudTopBar {
   const height = HUD_ACTION_ROW_HEIGHT;
   const right = hudRowRight(layout);
   const available = right - HUD_HORIZONTAL_INSET;
-  const compact = available < 420;
+  const compact = available < 460;
   const btnW = compact ? 40 : TOP_BUTTON_WIDTH;
   const gap = compact ? 4 : TOP_BUTTON_GAP;
 
-  const shopX = right - btnW;
+  const settingsX = right - btnW;
+  const shopX = settingsX - gap - btnW;
   const speedX = shopX - gap - btnW;
   const pauseX = speedX - gap - btnW;
   const coinW = Math.max(48, Math.min(compact ? 64 : COIN_CHIP_WIDTH, pauseX - gap - HUD_HORIZONTAL_INSET - 120));
@@ -312,23 +472,29 @@ export function hudTopBar(layout: HudLayout): HudTopBar {
     pause: { x: pauseX, y, width: btnW, height },
     speed: { x: speedX, y, width: btnW, height },
     shop: { x: shopX, y, width: btnW, height },
+    settings: { x: settingsX, y, width: btnW, height },
   };
 }
 
-/** 顶栏块下沿（胶囊条 + 能量轨）。硬约束：`<= ARENA_TOP - ARENA_CLEARANCE`。 */
+/** 顶栏块下沿（胶囊条 + 效果徽章行 + 能量轨）。硬约束：`<= ARENA_TOP - ARENA_CLEARANCE`。 */
 export function hudBottomEdge(layout: HudLayout): number {
-  return hudActionRowTop(layout) + hudTopBlockHeight();
+  return hudActionRowTop(layout) + hudTopBlockHeight(layout);
 }
 
 /** Fever 能量轨的矩形（6px 纤细荧光轨，未积攒时不画任何文字）。 */
 export function feverBarRect(layout: HudLayout): HudRect {
-  const top = hudActionRowTop(layout) + HUD_ACTION_ROW_HEIGHT + HUD_ROW_GAP;
+  const top = hudActionRowTop(layout) + HUD_ACTION_ROW_HEIGHT + HUD_ROW_GAP + badgeRowOffset(layout);
   return {
     x: HUD_HORIZONTAL_INSET,
     y: top,
     width: Math.max(0, hudRowRight(layout) - HUD_HORIZONTAL_INSET),
     height: FEVER_BAR_HEIGHT,
   };
+}
+
+/** 效果徽章行在顶栏块内额外占的高度（未开启掉落时为 0）。 */
+function badgeRowOffset(layout: HudLayout): number {
+  return layout.dropBadges ? DROP_BADGE_ROW_HEIGHT + DROP_BADGE_ROW_GAP : 0;
 }
 
 /** Boss 血条矩形（纯展示，无命中区）—— 与 Fever 轨共用同一槽位，绝不额外下探到砖区。 */
@@ -342,44 +508,47 @@ export function bossBarRect(layout: HudLayout): HudRect {
   };
 }
 
-/** 底部技能按钮圆心的 y 坐标。 */
-export function skillButtonCenterY(layout: HudLayout): number {
-  const bottomInset = Math.max(0, layout.safeAreaBottom);
-  // Banner 可见时，可交互区底部 = Banner 顶 - 80px（内核口径），按钮整体上移。
-  const interactiveBottom = layout.bannerVisible ? layout.height - 100 - 80 : layout.height - bottomInset;
-  const preferred = layout.height - bottomInset - SKILL_BUTTON_BOTTOM_OFFSET;
-  return Math.min(preferred, interactiveBottom - SKILL_BUTTON_SIZE / 2 - 8);
-}
-
-/** 底部技能按钮（蓝 / 橙）的矩形。 */
-export function skillButtonRects(layout: HudLayout): { multi: HudRect; triple: HudRect } {
-  const cy = skillButtonCenterY(layout);
-  const half = SKILL_BUTTON_SIZE / 2;
+/**
+ * 效果徽章行（局内掉落道具的持续效果，纯展示、不可点击）。
+ *
+ * 行内从左往右排：图标 + 名称 + 层数 + 剩余时间进度条；
+ * 徽章本身**没有命中区**，这里只提供绘制层复用的几何。
+ *
+ * 未开启掉落时**不预留这一行**（高度为 0），顶栏块因此保持原有高度。
+ */
+export function dropBadgeRowRect(layout: HudLayout): HudRect {
+  const top = hudActionRowTop(layout) + HUD_ACTION_ROW_HEIGHT + HUD_ROW_GAP;
   return {
-    multi: {
-      x: SKILL_BUTTON_LEFT_CENTER - half,
-      y: cy - half,
-      width: SKILL_BUTTON_SIZE,
-      height: SKILL_BUTTON_SIZE,
-    },
-    triple: {
-      x: SKILL_BUTTON_RIGHT_CENTER - half,
-      y: cy - half,
-      width: SKILL_BUTTON_SIZE,
-      height: SKILL_BUTTON_SIZE,
-    },
+    x: HUD_HORIZONTAL_INSET,
+    y: top,
+    width: Math.max(0, layout.width - HUD_HORIZONTAL_INSET * 2),
+    height: layout.dropBadges ? DROP_BADGE_ROW_HEIGHT : 0,
   };
 }
 
-/** 右下角音效按钮矩形。 */
-export function sideButtonRect(layout: HudLayout): HudRect {
-  const cy = skillButtonCenterY(layout);
-  const half = SIDE_BUTTON_SIZE / 2;
+/**
+ * 第 `slot` 个效果徽章的矩形（从左往右排）。
+ *
+ * @param slot 槽位下标（0 起）。
+ */
+export function dropBadgeRect(layout: HudLayout, slot: number): HudRect {
+  const row = dropBadgeRowRect(layout);
   return {
-    x: layout.width - SIDE_BUTTON_RIGHT_CENTER - half,
-    y: cy - half,
-    width: SIDE_BUTTON_SIZE,
-    height: SIDE_BUTTON_SIZE,
+    x: row.x + slot * (DROP_BADGE_WIDTH + DROP_BADGE_GAP),
+    y: row.y,
+    width: DROP_BADGE_WIDTH,
+    height: row.height,
+  };
+}
+
+/** 「+N」汇总徽章的矩形（徽章数量超过上限时收尾用）。 */
+export function dropBadgeOverflowRect(layout: HudLayout, slot: number): HudRect {
+  const row = dropBadgeRowRect(layout);
+  return {
+    x: row.x + slot * (DROP_BADGE_WIDTH + DROP_BADGE_GAP),
+    y: row.y,
+    width: DROP_BADGE_OVERFLOW_WIDTH,
+    height: row.height,
   };
 }
 
@@ -481,21 +650,19 @@ function region(id: string, kind: HudRegionKind, rect: HudRect): HudHitRegion {
 }
 
 /**
- * 构建 HUD 常驻命中区（暂停 / 倍速 / 商店 / 蓝技能 / 橙技能 / 音效）。
+ * 构建 HUD 常驻命中区（暂停 / 倍速 / 皮肤 / 设置）。
  *
- * 顶部三个按钮右对齐到 `hudRowRight`，天然避开右上角胶囊；
- * 底部按钮落在 Banner 禁区之上。
+ * 顶部按钮右对齐到 `hudRowRight`，天然避开右上角胶囊。
+ * 局内掉落道具的「效果徽章」是纯展示元素，**没有命中区**；
+ * 底部也不再有任何常驻按钮（技能已全部改为局内掉落获得）。
  */
 export function buildHudRegions(layout: HudLayout): HudHitRegion[] {
   const bar = hudTopBar(layout);
-  const skills = skillButtonRects(layout);
   return [
     region('hud.pause', 'hud', bar.pause),
     region('hud.speed', 'hud', bar.speed),
     region('hud.shop', 'hud', bar.shop),
-    region('hud.skill.multi', 'hud', skills.multi),
-    region('hud.skill.triple', 'hud', skills.triple),
-    region('hud.sound', 'hud', sideButtonRect(layout)),
+    region('hud.settings', 'hud', bar.settings),
   ];
 }
 
@@ -503,8 +670,13 @@ export function buildHudRegions(layout: HudLayout): HudHitRegion[] {
  * 构建通用弹窗的命中区（关闭 + 若干动作按钮）。
  *
  * @param actionCount 动作按钮数量（0~3）。
+ * @param result 是否为结算弹窗（带星级，动作按钮整体下移）。
  */
-export function buildModalRegions(layout: HudLayout, actionCount: number): HudHitRegion[] {
+export function buildModalRegions(
+  layout: HudLayout,
+  actionCount: number,
+  result = false,
+): HudHitRegion[] {
   const regions: HudHitRegion[] = [];
   const closeX = MODAL_PANEL.x + MODAL_PANEL.width - MODAL_CLOSE_SIZE.width - 8;
   const closeY = MODAL_PANEL.y + 12;
@@ -517,12 +689,13 @@ export function buildModalRegions(layout: HudLayout, actionCount: number): HudHi
     }),
   );
   const actionX = Math.round((layout.width - MODAL_ACTION_WIDTH) / 2);
+  const topOffset = result ? MODAL_RESULT_ACTION_TOP_OFFSET : MODAL_ACTION_TOP_OFFSET;
   const count = Math.max(0, Math.min(3, actionCount));
   for (let i = 0; i < count; i += 1) {
     regions.push(
       region(`modal.action.${i}`, 'modal', {
         x: actionX,
-        y: MODAL_PANEL.y + MODAL_ACTION_TOP_OFFSET + i * (MODAL_ACTION_HEIGHT + MODAL_ACTION_GAP),
+        y: MODAL_PANEL.y + topOffset + i * (MODAL_ACTION_HEIGHT + MODAL_ACTION_GAP),
         width: MODAL_ACTION_WIDTH,
         height: MODAL_ACTION_HEIGHT,
       }),
@@ -618,17 +791,20 @@ export function buildLevelSelectRegions(
       height: LEVEL_CLOSE_SIZE.height,
     }),
   );
-  const tabX = LEVEL_PANEL.x + Math.round((LEVEL_PANEL.width - LEVEL_TAB_WIDTH * 2 - LEVEL_TAB_GAP) / 2);
-  const tabY = LEVEL_PANEL.y + LEVEL_TAB_TOP_OFFSET;
-  regions.push(
-    region('level.tab.classic', 'level', { x: tabX, y: tabY, width: LEVEL_TAB_WIDTH, height: LEVEL_TAB_HEIGHT }),
-    region('level.tab.step3', 'level', {
-      x: tabX + LEVEL_TAB_WIDTH + LEVEL_TAB_GAP,
-      y: tabY,
-      width: LEVEL_TAB_WIDTH,
-      height: LEVEL_TAB_HEIGHT,
-    }),
+  const tabX = LEVEL_PANEL.x + Math.round(
+    (LEVEL_PANEL.width - (LEVEL_TAB_COUNT * LEVEL_TAB_WIDTH + (LEVEL_TAB_COUNT - 1) * LEVEL_TAB_GAP)) / 2,
   );
+  const tabY = LEVEL_PANEL.y + LEVEL_TAB_TOP_OFFSET;
+  for (let i = 0; i < LEVEL_TAB_COUNT; i += 1) {
+    regions.push(
+      region(`level.tab.${i}`, 'level', {
+        x: tabX + i * (LEVEL_TAB_WIDTH + LEVEL_TAB_GAP),
+        y: tabY,
+        width: LEVEL_TAB_WIDTH,
+        height: LEVEL_TAB_HEIGHT,
+      }),
+    );
+  }
   const gridX = LEVEL_PANEL.x + Math.round(
     (LEVEL_PANEL.width - (LEVEL_GRID_COLS * LEVEL_TILE_WIDTH + (LEVEL_GRID_COLS - 1) * LEVEL_TILE_GAP)) / 2,
   );
@@ -663,14 +839,205 @@ export function levelTileRect(i: number): HudRect {
   };
 }
 
-/** 选关面板分页按钮矩形（`index`：0 = 经典 20 关，1 = Step 3 挑战关）。 */
+/** 选关面板分页按钮矩形（`index`：0~3 = 第 1~4 章，4 = 试炼关）。 */
 export function levelTabRect(index: number): HudRect {
-  const tabX = LEVEL_PANEL.x + Math.round((LEVEL_PANEL.width - LEVEL_TAB_WIDTH * 2 - LEVEL_TAB_GAP) / 2);
+  const tabX = LEVEL_PANEL.x + Math.round(
+    (LEVEL_PANEL.width - (LEVEL_TAB_COUNT * LEVEL_TAB_WIDTH + (LEVEL_TAB_COUNT - 1) * LEVEL_TAB_GAP)) / 2,
+  );
   return {
     x: tabX + index * (LEVEL_TAB_WIDTH + LEVEL_TAB_GAP),
     y: LEVEL_PANEL.y + LEVEL_TAB_TOP_OFFSET,
     width: LEVEL_TAB_WIDTH,
     height: LEVEL_TAB_HEIGHT,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 标题页 / 设置面板 / 机制徽章（绘制层与命中层共用同一份几何）           */
+/* ------------------------------------------------------------------ */
+
+/** 标题页第 `index` 个次按钮（0 = 选择关卡，1 = 皮肤商店）。 */
+export function titleSecondaryRect(index: number): HudRect {
+  const total = TITLE_SECONDARY_WIDTH * 2 + TITLE_SECONDARY_GAP;
+  const x = Math.round((WORLD_WIDTH - total) / 2) + index * (TITLE_SECONDARY_WIDTH + TITLE_SECONDARY_GAP);
+  return { x, y: TITLE_SECONDARY_TOP, width: TITLE_SECONDARY_WIDTH, height: TITLE_SECONDARY_HEIGHT };
+}
+
+/** 标题页左上角设置按钮（与顶栏同一水平带，天然避开右上角胶囊）。 */
+export function titleSettingsRect(layout: HudLayout): HudRect {
+  const y = Math.max(HUD_TOP_MIN, Math.min(hudActionRowTop(layout), hudMaxBottom() - TITLE_SETTINGS_SIZE));
+  return {
+    x: HUD_HORIZONTAL_INSET,
+    y,
+    width: TITLE_SETTINGS_SIZE,
+    height: TITLE_SETTINGS_SIZE,
+  };
+}
+
+/** 标题页命中区（开始游戏 / 选择关卡 / 皮肤商店 / 设置）。 */
+export function buildTitleRegions(layout: HudLayout): HudHitRegion[] {
+  return [
+    region('title.start', 'title', TITLE_START_BUTTON),
+    region('title.levels', 'title', titleSecondaryRect(0)),
+    region('title.shop', 'title', titleSecondaryRect(1)),
+    region('title.settings', 'title', titleSettingsRect(layout)),
+  ];
+}
+
+/** 设置面板第 `i` 个开关行的矩形（0 = 音效，1 = 音乐，2 = 震动）。 */
+export function settingsRowRect(i: number): HudRect {
+  return {
+    x: SETTINGS_PANEL.x + 16,
+    y: SETTINGS_PANEL.y + SETTINGS_ROW_TOP_OFFSET + i * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP),
+    width: SETTINGS_PANEL.width - 32,
+    height: SETTINGS_ROW_HEIGHT,
+  };
+}
+
+/** 设置面板第 `i` 行的开关的矩形。 */
+export function settingsToggleRect(i: number): HudRect {
+  const row = settingsRowRect(i);
+  return {
+    x: row.x + row.width - 20 - SETTINGS_TOGGLE_WIDTH,
+    y: row.y + Math.round((row.height - SETTINGS_TOGGLE_HEIGHT) / 2),
+    width: SETTINGS_TOGGLE_WIDTH,
+    height: SETTINGS_TOGGLE_HEIGHT,
+  };
+}
+
+/**
+ * 设置面板第 `i` 个入口行的矩形（0 = 隐私政策，1 = 联系客服，2 = 重看引导）。
+ *
+ * 入口行整行可点（没有开关），因此命中区就是整行矩形。
+ */
+export function settingsLinkRowRect(i: number): HudRect {
+  return {
+    x: SETTINGS_PANEL.x + 16,
+    y:
+      SETTINGS_PANEL.y +
+      SETTINGS_LINK_ROW_TOP_OFFSET +
+      i * (SETTINGS_LINK_ROW_HEIGHT + SETTINGS_LINK_ROW_GAP),
+    width: SETTINGS_PANEL.width - 32,
+    height: SETTINGS_LINK_ROW_HEIGHT,
+  };
+}
+
+/** 设置面板底部动作按钮（返回）的矩形。 */
+export function settingsActionRect(): HudRect {
+  return {
+    x: Math.round((WORLD_WIDTH - SETTINGS_ACTION_WIDTH) / 2),
+    y: SETTINGS_PANEL.y + SETTINGS_ACTION_TOP_OFFSET,
+    width: SETTINGS_ACTION_WIDTH,
+    height: SETTINGS_ACTION_HEIGHT,
+  };
+}
+
+/**
+ * 设置面板命中区（三个开关 + 三个入口 + 返回 + 关闭）。
+ *
+ * 入口行（隐私政策 / 联系客服 / 重看引导）是**整行**命中区，与绘制层
+ * （`CanvasHudRenderer.drawSettings`）复用同一份 `settingsLinkRowRect`。
+ */
+export function buildSettingsRegions(): HudHitRegion[] {
+  const closeX = SETTINGS_PANEL.x + SETTINGS_PANEL.width - SETTINGS_CLOSE_SIZE.width - 8;
+  const closeY = SETTINGS_PANEL.y + 12;
+  return [
+    region('settings.close', 'settings', {
+      x: closeX,
+      y: closeY,
+      width: SETTINGS_CLOSE_SIZE.width,
+      height: SETTINGS_CLOSE_SIZE.height,
+    }),
+    region('settings.toggle.sfx', 'settings', settingsToggleRect(0)),
+    region('settings.toggle.music', 'settings', settingsToggleRect(1)),
+    region('settings.toggle.haptics', 'settings', settingsToggleRect(2)),
+    region('settings.privacy', 'settings', settingsLinkRowRect(0)),
+    region('settings.support', 'settings', settingsLinkRowRect(1)),
+    region('settings.tutorial', 'settings', settingsLinkRowRect(2)),
+    region('settings.back', 'settings', settingsActionRect()),
+  ];
+}
+
+/* ------------------------------------------------------------------ */
+/* 长文本弹窗（隐私政策 / 帮助与反馈）                                  */
+/* ------------------------------------------------------------------ */
+
+/** 长文本弹窗的关闭按钮矩形。 */
+export function infoCloseRect(): HudRect {
+  return {
+    x: INFO_PANEL.x + INFO_PANEL.width - INFO_CLOSE_SIZE.width - 8,
+    y: INFO_PANEL.y + 12,
+    width: INFO_CLOSE_SIZE.width,
+    height: INFO_CLOSE_SIZE.height,
+  };
+}
+
+/** 长文本弹窗正文区域（用于按宽度折行）。 */
+export function infoBodyRect(): HudRect {
+  return {
+    x: INFO_PANEL.x + INFO_TEXT_PADDING,
+    y: INFO_PANEL.y + INFO_BODY_TOP_OFFSET,
+    width: INFO_PANEL.width - INFO_TEXT_PADDING * 2,
+    height: INFO_BODY_MAX_LINES * INFO_BODY_LINE_HEIGHT,
+  };
+}
+
+/** 长文本弹窗底部动作按钮（关闭）的矩形。 */
+export function infoActionRect(): HudRect {
+  return {
+    x: Math.round((WORLD_WIDTH - INFO_ACTION_WIDTH) / 2),
+    y: INFO_PANEL.y + INFO_ACTION_TOP_OFFSET,
+    width: INFO_ACTION_WIDTH,
+    height: INFO_ACTION_HEIGHT,
+  };
+}
+
+/**
+ * 构建长文本弹窗的命中区（关闭按钮 + 底部动作按钮）。
+ *
+ * 动作按钮数量上限 3（docs/04 §11.2）；本项目只用 1 个「关闭」。
+ */
+export function buildInfoRegions(actionCount = 1): HudHitRegion[] {
+  const regions: HudHitRegion[] = [];
+  regions.push(region('info.close', 'info', infoCloseRect()));
+  const count = Math.max(0, Math.min(3, actionCount));
+  for (let i = 0; i < count; i += 1) {
+    regions.push(
+      region(`info.action.${i}`, 'info', {
+        x: infoActionRect().x,
+        y: infoActionRect().y + i * (INFO_ACTION_HEIGHT + 24),
+        width: INFO_ACTION_WIDTH,
+        height: INFO_ACTION_HEIGHT,
+      }),
+    );
+  }
+  return regions;
+}
+
+/**
+ * 机制徽章占用的右侧宽度（0 个时为 0）。
+ *
+ * 徽章与 Fever 能量轨 / Boss 血条**同一行**、右对齐，因此不会额外下探到砖区。
+ */
+export function mechanicPillsWidth(count: number): number {
+  if (count <= 0) return 0;
+  return count * MECHANIC_PILL_WIDTH + (count - 1) * MECHANIC_PILL_GAP;
+}
+
+/**
+ * 第 `slot` 个机制徽章的矩形（`slot` 从 0 开始，从左往右排）。
+ *
+ * @param count 本帧实际显示的徽章数量（决定整组右对齐的起点）。
+ */
+export function mechanicPillRect(layout: HudLayout, slot: number, count: number): HudRect {
+  const rail = feverBarRect(layout);
+  const right = rail.x + rail.width;
+  const groupWidth = mechanicPillsWidth(count);
+  return {
+    x: right - groupWidth + slot * (MECHANIC_PILL_WIDTH + MECHANIC_PILL_GAP),
+    y: rail.y + Math.round((Math.max(rail.height, BOSS_BAR_HEIGHT) - MECHANIC_PILL_HEIGHT) / 2),
+    width: MECHANIC_PILL_WIDTH,
+    height: MECHANIC_PILL_HEIGHT,
   };
 }
 
@@ -702,7 +1069,7 @@ export interface CanvasHitTesterOptions extends HudLayoutOptions {
  * 命中区检测器。
  *
  * 命中优先级：**覆盖层（弹窗 / 商店 / 选关）> HUD 常驻**。
- * 弹窗打开时 HUD 全部失效 —— 这既是模态语义，也避免「点弹窗按钮时顺手触发了技能」。
+ * 弹窗打开时 HUD 全部失效 —— 这既是模态语义，也避免「点弹窗按钮时顺手误触了顶栏按钮」。
  */
 export class CanvasHitTester {
   readonly layout: HudLayout;

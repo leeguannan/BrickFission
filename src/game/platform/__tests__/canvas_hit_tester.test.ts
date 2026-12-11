@@ -9,20 +9,27 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ARENA_TOP } from '../../core/constants.js';
+import { ARENA_BOTTOM, ARENA_TOP, PADDLE_Y } from '../../core/constants.js';
 import {
   CAPSULE_CLEARANCE,
   CAPSULE_ZONE_HEIGHT,
   CAPSULE_ZONE_WIDTH,
   CanvasHitTester,
+  INFO_PANEL,
+  SETTINGS_PANEL,
+  TUTORIAL_HINT_HEIGHT,
   buildHudRegions,
+  buildInfoRegions,
   buildModalRegions,
   buildLevelSelectRegions,
   buildRogueRegions,
+  buildSettingsRegions,
   buildShopRegions,
   bossBarRect,
   computeContainViewport,
   computeHudLayout,
+  dropBadgeRect,
+  dropBadgeRowRect,
   feverBarRect,
   hudActionRowTop,
   hudBottomEdge,
@@ -32,8 +39,8 @@ import {
   mapDeviceRectToLogical,
   mapDeviceYToLogical,
   rectsOverlap,
-  skillButtonCenterY,
-  skillButtonRects,
+  settingsLinkRowRect,
+  tutorialHintRect,
   type HudHitRegion,
 } from '../CanvasHitTester.js';
 
@@ -46,14 +53,8 @@ function ids(regions: readonly HudHitRegion[]): string[] {
 
 test('命中区 · HUD 常驻区数量与 id 稳定', () => {
   const tester = new CanvasHitTester({ safeAreaTop: 100 });
-  assert.deepEqual(ids(tester.hud), [
-    'hud.pause',
-    'hud.speed',
-    'hud.shop',
-    'hud.skill.multi',
-    'hud.skill.triple',
-    'hud.sound',
-  ]);
+  // 技能键（连发 / 分裂）已移除：道具只能局内从天上获得，HUD 不再有技能按钮。
+  assert.deepEqual(ids(tester.hud), ['hud.pause', 'hud.speed', 'hud.shop', 'hud.settings']);
 });
 
 test('命中区 · HUD 热区两两不重叠', () => {
@@ -77,18 +78,26 @@ test('命中区 · HUD 热区不落入右上角胶囊区', () => {
   assert.deepEqual(tester.validate().forbidden, []);
 });
 
-test('命中区 · Banner 可见时技能按钮上移且不落入 Banner 禁区', () => {
-  const withoutBanner = computeHudLayout({ safeAreaTop: 100, bannerVisible: false });
-  const withBanner = computeHudLayout({ safeAreaTop: 100, bannerVisible: true });
-  assert.ok(skillButtonCenterY(withBanner) < skillButtonCenterY(withoutBanner));
-  // Banner 顶 = 高度 - 100，热区底必须在其上方 80px 以上
-  const rects = skillButtonRects(withBanner);
-  const multiBottom = rects.multi.y + rects.multi.height;
-  assert.ok(multiBottom <= HEIGHT - 100 - 80, `技能按钮底 ${multiBottom} 侵入了 Banner 禁区`);
-
+test('命中区 · Banner 可见时 HUD 热区不落入 Banner 禁区', () => {
   const tester = new CanvasHitTester({ safeAreaTop: 100, bannerVisible: true });
   assert.ok(tester.banner);
   assert.deepEqual(tester.validate().forbidden, []);
+});
+
+test('命中区 · 掉落效果徽章行在顶栏块内且不压砖区', () => {
+  const layout = computeHudLayout({ safeAreaTop: 100, dropBadges: true });
+  const row = dropBadgeRowRect(layout);
+  // 徽章行夹在顶栏按钮行与能量轨之间，整块顶栏仍然收在砖区之上。
+  assert.ok(row.y >= hudActionRowTop(layout));
+  assert.ok(row.y + row.height <= hudMaxBottom() + 1e-6);
+  // 徽章从左往右排，且都在徽章行内。
+  const first = dropBadgeRect(layout, 0);
+  const last = dropBadgeRect(layout, 4);
+  assert.ok(first.x >= row.x - 1e-6);
+  assert.ok(last.x + last.width <= row.x + row.width + 1e-6);
+  // 未开启掉落时不预留徽章行。
+  const plain = computeHudLayout({ safeAreaTop: 100 });
+  assert.ok(dropBadgeRowRect(plain).height < dropBadgeRowRect(layout).height);
 });
 
 test('命中区 · Banner 不可见时不存在底部禁区', () => {
@@ -194,12 +203,6 @@ test('命中区 · 顶栏按钮组右对齐到胶囊左侧，绝不压胶囊', (
   const tester = new CanvasHitTester(layout);
   assert.deepEqual(tester.validate().forbidden, []);
   assert.deepEqual(tester.validate().overlaps, []);
-});
-
-test('命中区 · 底部安全区越大，技能按钮越靠上', () => {
-  const none = computeHudLayout({ safeAreaTop: 100, safeAreaBottom: 0 });
-  const inset = computeHudLayout({ safeAreaTop: 100, safeAreaBottom: 40 });
-  assert.ok(skillButtonCenterY(inset) < skillButtonCenterY(none));
 });
 
 test('命中区 · buildHudRegions 产出的区域与检测器内部一致', () => {
@@ -345,15 +348,14 @@ test('Step 3 命中区 · Boss 血条与 Fever 轨共用槽位且不压砖区', 
 /* 选关面板：分页 + 关卡瓷砖命中区                                      */
 /* ------------------------------------------------------------------ */
 
-test('选关 · 命中区含关闭 / 两个分页 / 每块关卡瓷砖', () => {
+test('选关 · 命中区含关闭 / 五个页签 / 每块关卡瓷砖', () => {
   const layout = computeHudLayout({ safeAreaTop: 100 });
-  const indexes = Array.from({ length: 20 }, (_, i) => i);
+  const indexes = Array.from({ length: 10 }, (_, i) => i);
   const regions = buildLevelSelectRegions(layout, indexes);
   const ids = regions.map((r) => r.id);
   assert.ok(ids.includes('level.close'));
-  assert.ok(ids.includes('level.tab.classic'));
-  assert.ok(ids.includes('level.tab.step3'));
-  assert.equal(ids.filter((id) => id.startsWith('level.pick.')).length, 20);
+  for (let tab = 0; tab < 5; tab += 1) assert.ok(ids.includes(`level.tab.${tab}`));
+  assert.equal(ids.filter((id) => id.startsWith('level.pick.')).length, 10);
   const tester = new CanvasHitTester({ safeAreaTop: 100 });
   tester.setOverlay(regions);
   assert.deepEqual(tester.validate().overlaps, []);
@@ -379,4 +381,106 @@ test('Step 3 命中区 · 点击三选一卡片返回 rogue 热区，未命中�
   assert.equal(hit?.id, 'rogue.card.1');
   assert.equal(hit?.kind, 'rogue');
   assert.equal(tester.hitTest(2, HEIGHT - 2), null);
+});
+
+/* ------------------------------------------------------------------ */
+/* 设置面板（3 行开关 + 3 行入口 + 返回）与长文本弹窗                      */
+/* ------------------------------------------------------------------ */
+
+test('设置面板 · 命中区含关闭 / 三个开关 / 三个入口 / 返回，id 稳定', () => {
+  const regions = buildSettingsRegions();
+  assert.deepEqual(ids(regions), [
+    'settings.close',
+    'settings.toggle.sfx',
+    'settings.toggle.music',
+    'settings.toggle.haptics',
+    'settings.privacy',
+    'settings.support',
+    'settings.tutorial',
+    'settings.back',
+  ]);
+});
+
+test('设置面板 · 命中区两两不重叠，且不落入胶囊区与底部 Banner 禁区', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100, bannerVisible: true });
+  tester.setOverlay(buildSettingsRegions());
+  const result = tester.validate();
+  assert.deepEqual(result.overlaps, []);
+  assert.deepEqual(result.forbidden, []);
+});
+
+test('设置面板 · 面板底边不溢出画布，也不压进底部 Banner 禁区', () => {
+  const bottom = SETTINGS_PANEL.y + SETTINGS_PANEL.height;
+  assert.ok(bottom <= HEIGHT, `设置面板底边 ${bottom} 溢出画布`);
+  assert.ok(bottom < HEIGHT - 100, `设置面板底边 ${bottom} 落进 Banner 禁区`);
+  // 三个入口行 + 返回按钮都排在面板之内。
+  for (let i = 0; i < 3; i += 1) {
+    const row = settingsLinkRowRect(i);
+    assert.ok(row.y >= SETTINGS_PANEL.y, '入口行跑到面板外');
+    assert.ok(row.y + row.height <= bottom, '入口行越过面板底边');
+  }
+});
+
+test('设置面板 · 三个入口行整行可点（隐私政策 / 联系客服 / 重看引导）', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  tester.setOverlay(buildSettingsRegions());
+  for (const [index, id] of [
+    [0, 'settings.privacy'],
+    [1, 'settings.support'],
+    [2, 'settings.tutorial'],
+  ] as const) {
+    const row = settingsLinkRowRect(index);
+    const hit = tester.hitTest(row.x + row.width / 2, row.y + row.height / 2);
+    assert.equal(hit?.id, id);
+    assert.equal(hit?.kind, 'settings');
+  }
+});
+
+test('长文本弹窗 · 命中区含关闭按钮与动作按钮，动作按钮最多 3 个', () => {
+  const regions = buildInfoRegions(5);
+  assert.deepEqual(ids(regions), ['info.close', 'info.action.0', 'info.action.1', 'info.action.2']);
+  for (const region of regions) assert.equal(region.kind, 'info');
+});
+
+test('长文本弹窗 · 命中区两两不重叠，且不落入胶囊区与底部 Banner 禁区', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100, bannerVisible: true });
+  tester.setOverlay(buildInfoRegions(1));
+  const result = tester.validate();
+  assert.deepEqual(result.overlaps, []);
+  assert.deepEqual(result.forbidden, []);
+});
+
+test('长文本弹窗 · 面板底边不溢出画布，也不压进底部 Banner 禁区', () => {
+  const bottom = INFO_PANEL.y + INFO_PANEL.height;
+  assert.ok(bottom <= HEIGHT, `隐私弹窗底边 ${bottom} 溢出画布`);
+  assert.ok(bottom < HEIGHT - 100, `隐私弹窗底边 ${bottom} 落进 Banner 禁区`);
+});
+
+test('长文本弹窗 · 点击「关闭」命中 info.action.0', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100 });
+  tester.setOverlay(buildInfoRegions(1));
+  const action = tester.overlay.find((r) => r.id === 'info.action.0');
+  assert.ok(action);
+  assert.equal(tester.hitTest(action.x + action.width / 2, action.y + action.height / 2)?.id, 'info.action.0');
+});
+
+/* ------------------------------------------------------------------ */
+/* 新手引导提示条（纯展示，无命中区）                                    */
+/* ------------------------------------------------------------------ */
+
+test('新手引导 · 提示条落在砖阵下沿与挡板之间的空白带', () => {
+  const rect = tutorialHintRect();
+  assert.ok(rect.y >= ARENA_BOTTOM, `提示条压到了砖阵（y=${rect.y}）`);
+  assert.ok(rect.y + rect.height <= PADDLE_Y, `提示条压到了挡板`);
+  assert.equal(rect.height, TUTORIAL_HINT_HEIGHT);
+});
+
+test('新手引导 · 提示条不压顶栏、不碰右上角胶囊、不落进底部 Banner 禁区', () => {
+  const tester = new CanvasHitTester({ safeAreaTop: 100, bannerVisible: true });
+  const rect = tutorialHintRect();
+  // 顶栏下沿必须在砖阵上方，提示条要在它之下。
+  assert.ok(rect.y > hudMaxBottom(), '提示条压住了顶栏');
+  assert.ok(rect.y > hudBottomEdge(tester.layout));
+  assert.equal(rectsOverlap(rect, tester.capsule), false, '提示条压到了右上角胶囊');
+  assert.equal(tester.isInBannerZone(rect.x + rect.width / 2, rect.y + rect.height / 2), false);
 });

@@ -92,6 +92,49 @@ export interface WechatUpdateManager {
   applyUpdate?(): void;
 }
 
+/**
+ * 微信隐私协议 / 客服会话 / 分享图导出（**全部按「可缺失」处理**）。
+ *
+ * 这些 API 的可用性取决于基础库版本与账号配置：
+ *   - `openPrivacyContract`：基础库 2.32.3+；
+ *   - `openCustomerServiceConversation`：需要在微信后台开通客服能力；
+ *   - `canvasToTempFilePath`：部分开发者工具 / 模拟器不提供。
+ * 因此调用方**必须**准备内置回退路径，绝不能因为缺失而让功能不可用。
+ */
+export interface WechatPrivacyContractApi {
+  openPrivacyContract?(options: {
+    success?(): void;
+    fail?(res: { errMsg: string }): void;
+  }): void;
+}
+
+export interface WechatCustomerServiceApi {
+  openCustomerServiceConversation?(options: {
+    sessionFrom?: string;
+    success?(): void;
+    fail?(res: { errMsg: string }): void;
+  }): void;
+}
+
+export interface WechatCanvasToTempFilePathApi {
+  canvasToTempFilePath?(options: {
+    /** 目标画布（微信小游戏的主画布通过 `canvas` 传入）。 */
+    canvas?: WechatCanvas;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    /** 输出宽度（分享图按 5:4 裁切）。 */
+    destWidth?: number;
+    /** 输出高度（分享图按 5:4 裁切）。 */
+    destHeight?: number;
+    fileType?: 'jpg' | 'png';
+    quality?: number;
+    success?(res: { tempFilePath: string }): void;
+    fail?(res: { errMsg: string }): void;
+  }): void;
+}
+
 /** 微信宿主对象（只列本项目用到的 API）。 */
 export interface WechatApi {
   /**
@@ -172,6 +215,43 @@ export interface WechatApi {
    * 调用方必须按「可缺失」处理。`query` 可能是对象或字符串，见 `WechatLaunchQuery`。
    */
   getLaunchOptionsSync?(): { scene?: number; query?: WechatLaunchQuery };
+  /**
+   * 打开宿主隐私协议页（**可选**，基础库 2.32.3+）。
+   *
+   * 缺失或调用失败时，调用方必须回退到内置的隐私政策文本弹窗。
+   */
+  openPrivacyContract?(options: {
+    success?(): void;
+    fail?(res: { errMsg: string }): void;
+  }): void;
+  /**
+   * 打开宿主客服会话（**可选**，需在微信后台开通客服能力）。
+   *
+   * 缺失或调用失败时，调用方必须回退到内置的「帮助与反馈」文本弹窗。
+   */
+  openCustomerServiceConversation?(options: {
+    sessionFrom?: string;
+    success?(): void;
+    fail?(res: { errMsg: string }): void;
+  }): void;
+  /**
+   * 把画布导出为临时文件（**可选**，用于分享图）。
+   *
+   * 缺失或导出失败时，调用方必须静默回退为「不带图分享」。
+   */
+  canvasToTempFilePath?(options: {
+    canvas?: WechatCanvas;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    destWidth?: number;
+    destHeight?: number;
+    fileType?: 'jpg' | 'png';
+    quality?: number;
+    success?(res: { tempFilePath: string }): void;
+    fail?(res: { errMsg: string }): void;
+  }): void;
 }
 
 /**
@@ -461,15 +541,114 @@ export class WechatAdapter implements IPlatformAdapter {
     this.bannerCbs.add(cb);
   }
 
-  shareAppMessage(params: { title: string; query?: string }): void {
+  shareAppMessage(params: { title: string; query?: string; imageUrl?: string }): void {
     try {
-      this.api.shareAppMessage({
+      const options: { title: string; query: string; imageUrl?: string } = {
         title: params.title || this.shareTitle,
         query: params.query ?? '',
-      });
+      };
+      // 分享图可有可无：只有拿到临时文件路径时才带上，绝不因为缺图而让分享失败。
+      if (params.imageUrl) options.imageUrl = params.imageUrl;
+      this.api.shareAppMessage(options);
     } catch {
       /* 分享失败不阻断游戏 */
     }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 隐私政策 / 联系客服（宿主能力可缺失，均有内置回退）                */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 打开宿主隐私协议页（`wx.openPrivacyContract`，基础库 2.32.3+）。
+   *
+   * @param onHostFail 宿主回调 `fail` 时的通知（宿主拒绝打开 → 调用方回退内置文本弹窗）。
+   * @returns true = 宿主 API 存在并已接管；false = 宿主不支持（调用方**必须**回退内置文本弹窗）。
+   */
+  openPrivacyContract(onHostFail?: () => void): boolean {
+    const probe = this.api.openPrivacyContract;
+    if (typeof probe !== 'function') return false;
+    try {
+      probe.call(this.api, {
+        success: () => undefined,
+        fail: () => onHostFail?.(),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 打开宿主客服会话（`wx.openCustomerServiceConversation`）。
+   *
+   * @param onHostFail 宿主回调 `fail` 时的通知（宿主拒绝打开 → 调用方回退内置帮助弹窗）。
+   * @returns true = 宿主 API 存在并已接管；false = 宿主不支持（调用方**必须**回退内置帮助弹窗）。
+   */
+  openCustomerServiceConversation(onHostFail?: () => void): boolean {
+    const probe = this.api.openCustomerServiceConversation;
+    if (typeof probe !== 'function') return false;
+    try {
+      probe.call(this.api, {
+        sessionFrom: 'settings',
+        success: () => undefined,
+        fail: () => onHostFail?.(),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 把主画布当前画面导出为临时文件路径（分享图）。
+   *
+   * 分享是**同步**接口（`shareAppMessage`），因此图片必须**提前**异步生成并缓存；
+   * 本方法返回 Promise，调用方在结算弹窗打开时预热，分享时直接取缓存。
+   *
+   * @returns 临时文件路径；宿主不支持或导出失败时返回 null（静默回退为不带图分享）。
+   */
+  exportShareImage(options: {
+    canvas: WechatCanvas;
+    /** 源矩形（画布像素坐标）。 */
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    /** 输出尺寸（分享图按 5:4 裁切）。 */
+    destWidth: number;
+    destHeight: number;
+  }): Promise<string | null> {
+    const probe = this.api.canvasToTempFilePath;
+    if (typeof probe !== 'function') return Promise.resolve(null);
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      const finish = (path: string | null): void => {
+        if (settled) return;
+        settled = true;
+        resolve(path);
+      };
+      try {
+        probe.call(this.api, {
+          canvas: options.canvas,
+          x: options.x,
+          y: options.y,
+          width: options.width,
+          height: options.height,
+          destWidth: options.destWidth,
+          destHeight: options.destHeight,
+          fileType: 'jpg',
+          quality: 0.9,
+          success: (res: { tempFilePath: string }) => {
+            const path = typeof res?.tempFilePath === 'string' ? res.tempFilePath : null;
+            finish(path && path.length > 0 ? path : null);
+          },
+          fail: () => finish(null),
+        });
+      } catch {
+        finish(null);
+      }
+    });
   }
 
   submitRankScore(levelId: string, timeSec: number): void {

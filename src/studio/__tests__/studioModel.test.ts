@@ -5,6 +5,7 @@ import {
   createStudioStateFromCells,
   mirroredPositions,
   paintAt,
+  resizeStudioState,
   clearGrid,
   countTiles,
   toDefinition,
@@ -140,5 +141,30 @@ describe('studioModel 纯逻辑模型', () => {
     paintAt(s, 1, 0, 'STEEL');
     assert.equal(s.cells[1]!.role, 'STEEL');
     assert.equal(makeSteelCell().hp, 9999);
+  });
+
+  test('resizeStudioState 保留重叠区砖块与笔刷设置，裁掉越界部分', () => {
+    const s = createStudioState(COLS, ROWS);
+    s.selectedHp = 3;
+    s.selectedColorIndex = 2;
+    s.mirror = 'HORIZONTAL';
+    paintAt(s, 0, 0, 'NORMAL');
+    paintAt(s, COLS - 1, ROWS - 1, 'STEEL');
+
+    // 放大：原内容整体保留，新增区域为空。
+    const bigger = resizeStudioState(s, COLS + 2, ROWS + 2);
+    assert.equal(bigger.cells.length, (COLS + 2) * (ROWS + 2));
+    assert.equal(bigger.cells[0]!.role, 'NORMAL');
+    assert.equal(bigger.cells[0]!.hp, 3);
+    assert.equal(bigger.cells[(ROWS - 1) * (COLS + 2) + (COLS - 1)]!.role, 'STEEL');
+    assert.equal(bigger.selectedHp, 3);
+    assert.equal(bigger.selectedColorIndex, 2);
+    assert.equal(bigger.mirror, 'HORIZONTAL');
+
+    // 缩小：越界砖块被裁掉，重叠区保留。
+    const smaller = resizeStudioState(s, COLS - 2, ROWS - 2);
+    assert.equal(smaller.cells.length, (COLS - 2) * (ROWS - 2));
+    assert.equal(smaller.cells[0]!.role, 'NORMAL');
+    assert.equal(countTiles(smaller).steel, 0, '右下角钢墙应被裁掉');
   });
 });

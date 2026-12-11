@@ -108,6 +108,21 @@ export class AdaptiveBGM {
     this.running = false;
   }
 
+  /**
+   * 背景音乐独立静音：静音时停止调度新音符（已排程的尾音自然衰减），
+   * 取消静音后从下一拍重新进入。音效总线不受影响。
+   */
+  setMusicMuted(muted: boolean): void {
+    if (muted) {
+      this.running = false;
+      return;
+    }
+    if (this.running) return;
+    this.currentStep = 0;
+    this.nextNoteTime = this.limiter.ctx.currentTime + 0.06;
+    this.running = true;
+  }
+
   get isRunning(): boolean {
     return this.running;
   }

@@ -137,15 +137,15 @@ src/
 | 命令 | 作用 | 当前结果 |
 | :--- | :--- | :--- |
 | `npm run lint` | `tsc -p tsconfig.core.json --noEmit && tsc --noEmit`（内核纯净 + 全量类型） | 零报错 |
-| `npm test` | `node:test` 单元测试（core / render / audio / levels / platform / ai / studio / wechat） | 418 例全绿 |
+| `npm test` | `node:test` 单元测试（core / render / audio / levels / platform / ai / studio / wechat） | **528 例全绿** |
 | `npm run bench` | 满池物理压测（引擎球池上限 200 球） | 平均 0.007~0.011ms/帧 |
-| `npm run test:bot` | 20 关 AI 无头通关回归（`scripts/test-levels-playthrough.ts`） | **V1 拍板基线**：17/20 通关 + 无 NaN/不可恢复 LOST + 全关破砖率 ≥70% + 单关 ≤300s → 实测 **17/20**，最低破砖率 70.2%（第 09 关），**exit 0** |
+| `npm run test:bot` | 40 关 AI 无头通关回归（`scripts/test-levels-playthrough.ts`） | **新基线（2026-12-10）**：通关 ≥38/40 + 无 NaN/不可恢复 LOST + 全关破砖率 ≥70% + 单关 ≤300s → 实测 **40/40 通关、破砖率 100%**，**exit 0** |
 | `npm run test:bot:ci` | 同 `test:bot`（保留别名，CI 与本地同一门禁） | 同上 |
-| `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | 9 条链路全绿 |
+| `npm run test:e2e` | Playwright 浏览器端到端（`tests/e2e/game.spec.ts`） | **11 条链路全绿** |
 | `npm run test:all` | 上述六步串行执行（宽松档口径） | 全绿 |
 | `npm run test:ai` | 仅机器人 AI 单元测试（`src/game/ai/__tests__/`） | 15 例全绿 |
-| `npm run build` | Vite 生产构建 | 产物 JS 189.26KB（gzip 56.30KB），远低于 500KB 目标 |
-| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **175.37KB**（落在 150~300KB 目标区间）；体积与禁用串守门全部通过，`game.json` 空字符串字段守门通过，产物内 `URLSearchParams` 命中 0 |
+| `npm run build` | Vite 生产构建 | 产物 JS **325.50KB**（gzip 85.66KB），低于 500KB 上限 |
+| `npm run build:wechat` | 微信小游戏打包（单文件 IIFE + `game.json` / `project.config.json` / `README_WECHAT.md`） | `dist-wechat/game.js` **298.04KB**（仍在 150~300KB 目标区间内，接近上沿；增量来自 40 关关卡数据与新美术模块）；体积与禁用串守门全部通过，`game.json` 空字符串字段守门通过 |
 
 ### 6.2 分层结构
 
@@ -663,3 +663,55 @@ src/
 1. **打包脚本此前是「测试盲区」**：`scripts/` 不在 tsconfig 的 `include` 内，`lint` 从不检查 `scripts/build-wechat.ts` 的类型错误。把它抽成 `src/` 模块后，配置常量与校验函数一并进入类型检查与单测覆盖。
 2. **守门必须是「能失败」的断言**：新增校验先用临时回退（把空占位字段塞回去）验证确实会以退出码 1 失败，再恢复，避免写出恒真断言。
 3. **CI 复核要与脚本守门分两层**：脚本守门负责开发期即时反馈，CI 的独立 grep 负责防「绕过脚本手改 `dist-wechat/`」；两层都通过才算闭环。
+
+---
+
+## 14. 关卡体系重建 + 微信端美术重做 + 工作台补完（2026-12-10）
+
+用户反馈四条：① 关卡太少；② 关卡应由易变难、难度慢慢叠加；③ 后端的关卡设计器是否已完成、是否可用；④ 画面太简陋、不像商业化游戏、太像软件系统。本轮逐条处理。
+
+### 14.1 关卡：20 关 → 40 关 / 4 章 × 10 关
+
+* 数据链路：`scripts/level-blueprints.ts`（蓝图 DSL）→ `scripts/generate-builtin-levels.ts`（生成 → 校验 → 评分 → 向目标难度曲线靠拢）。
+* **砖量 48 → 580 逐关递增**；难度分 12 → 77，章节均值逐章上升（单关有 ±10 分量级噪声，来自 20s 盲测清砖率，不强行逐关单调）。
+* **格宽随章节收窄**（28×24 → 30×30 → 32×30 → 33×33 → 42×38，对应砖宽 24 → 16px）：前期砖又大又少，后期才是高密度小砖。
+* **机制按章叠加**：第 1 章全 1 血 → 第 2 章 2 血 + 炸弹（第 13 关）+ 棱镜（第 16 关）→ 第 3 章钢墙结构 + 核心砖 + 3 血 → 第 4 章全机制高密度。
+* 章节名与页签文案集中在 `src/game/levels/chapters.ts`，微信 Canvas HUD 与 Web 面板共用；选关面板从 2 页签改为 **5 页签（4 章 + 试炼）**，卡片显示全局序号 + 关卡名 + 星级 + 最佳用时。
+* 打法表重标定（`scripts/calibrate-level-strategies.ts`，支持 40 关）；`npm run test:bot` 实测 **40/40 通关**，门禁 `BF_BOT_MIN_WON=38`。
+* 规格修订见 `docs/03` §5 的 2026-12-10 条目。
+
+### 14.2 画面：微信端渲染器美术重做
+
+* 新增 `BrickSpriteCache.ts`（砖面贴图**按格宽缓存**，大砖不再被放大糊掉）、`ParallaxBackdrop.ts`（两层视差 + 暗角 + 连击光晕）、`BallTrailPool.ts`（彗星拖尾环形缓冲）。
+* 砖块：糖果晶体渐变 + 内发光 + 斜面高光 + 镜面反光 + 底部厚度 + 软外发光；2 血白色加固内框、3 血金属护甲、钢墙拉丝钢板；炸弹 / 棱镜 / 核心高辨识度符号。
+* 背景：去掉「16px 战术网格」工程感底纹，改为深空底 + 视差星云 / 能量尘 + 战区能量场边框 + 砖阵底座辉光。
+* 球与挡板：球加发光核心与随速度变化的彗星拖尾；挡板加能量核心 / 端帽 / 推进光与跟随倾角。
+* 性能（390×844@2x、18 球同场实测）：**每帧全屏 blit 5 次**（上限 16）、**砖层 blit 1 次**、主循环 **0 arc / 0 渐变 / 0 shadowBlur**、零运行期分配、60 FPS。
+* 用户口径：本轮明确「守住零 GC 与零渐变，放宽 blit」，因此新增的视差 / 拖尾 / 暗角属于被允许的放宽项。
+* 长屏留白（390×844 上舞台上下各约 75px）不再是一条纯色黑带：`bakeBackdrop()` 额外烘焙一层**全屏星点 + 留白带星云**（确定性 LCG 分布，亮星带十字星芒），与舞台内尘埃层同一套配色。纯烘焙期成本，主循环仍是每帧 1 次底板 blit。
+
+### 14.3 关卡设计器：没有后端，只有前端工作台（已补完到可用）
+
+* **项目不存在任何后端**（无 server / api 目录）：关卡设计器是 Web 端的 Level Studio（`src/studio/`），存储在浏览器 `localStorage`。
+* 本轮补完：本地关卡库（保存 / 载入 / 重命名 / 删除，紧凑落盘格式，42×38 一关约 13KB）、JSON 导入（与导出严格互逆）、挑战码生成 + 复制、保存 / 导出 / 生成前的校验反馈（错误阻止、死区与封门只提示）。
+* 新增「网格尺寸（砖块大小）」下拉，可设计内置 40 关所用的五档网格。
+* 修了一个真 bug：钢墙笔刷原本用 `colorIndex 0`，而 Schema 解码把 STEEL 强制为 7，导致 JSON 往返丢色。
+* 仍未做（属产品决策）：云端存储 / 分享 / 审核；机制配置（mechanics）只能在导入 JSON 时带出，工作台里没有编辑入口。
+
+### 14.4 门禁复跑
+
+| 项目 | 结果 |
+| :--- | :--- |
+| `npm run lint` | 零报错 |
+| `npm test` | **528 例全绿**（含 40 关关卡库 / 打法表 / 章节 / 工作台新用例） |
+| `npm run bench` | 物理步远低于 16.67ms 预算 |
+| `npm run test:bot` | **40/40 通关**，破砖率 100%，无 NaN / LOST |
+| `npm run test:e2e` | **11 条全绿** |
+| `npm run build` / `build:wechat` | 通过（325.50KB / 298.04KB） |
+
+### 14.5 已知遗留
+
+1. 微信端新增预烘焙层约 +8MB 内存，需真机复核内存水位。
+2. `dist-wechat/game.js` 已到 298.04KB，接近 150~300KB 目标区间上沿；后续再加内容需考虑关卡数据分包。
+3. 难度分单关有 ±10 分量级噪声（20s 盲测清砖率的函数）；若要逐关严格单调，需要改评分器的动态分口径。
+4. 挑战码不携带配色与机制（分享码格式本身的限制）。

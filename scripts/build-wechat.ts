@@ -13,7 +13,14 @@
  *   4. 产物 `game.json` 不得含空字符串路径字段（开发者工具会判配置错误，
  *      形如 `["openDataContext"] 不能为 ''`，真机预检直接拦截）。
  *
- * 用法：`npm run build:wechat`
+ * 用法：
+ *   - `npm run build:wechat`：开发构建（AppID / 广告位用占位符，守门不检查发布配置）；
+ *   - `npm run build:wechat:release`（或 `BF_RELEASE=1`）：**发布构建**，
+ *     额外守门「AppID 与激励视频广告位必须已换成真实值」，否则直接失败。
+ *
+ * 环境变量：
+ *   - `WECHAT_APPID`：写进 `project.config.json` 的小游戏 AppID；
+ *   - `WECHAT_REWARDED_AD_UNIT_ID`：注入产物的激励视频广告位 ID。
  */
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -21,7 +28,10 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 import {
   collectGameJsonViolations,
+  collectReleaseViolations,
   WECHAT_GAME_JSON,
+  WECHAT_PLACEHOLDER_AD_UNIT_ID,
+  WECHAT_PLACEHOLDER_APPID,
 } from '../src/wechat/wechatPackConfig.js';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -55,7 +65,7 @@ const FORBIDDEN_PATTERNS: ReadonlyArray<{ pattern: string; reason: string }> = [
 const GAME_JSON = WECHAT_GAME_JSON;
 
 const PROJECT_CONFIG_JSON = {
-  appid: 'touristappid',
+  appid: WECHAT_PLACEHOLDER_APPID,
   projectname: '碎砖大裂变',
   description: '《碎砖大裂变》微信小游戏（Milestone 6 无 DOM 运行时）',
   setting: {
@@ -93,7 +103,17 @@ const README = `# 《碎砖大裂变》微信小游戏打包产物
    （模板里的 \`touristappid\` 是游客占位，导入后请在工具里替换）；
 3. 后台「小游戏」→ 「开发设置」→ 把「游戏相关域名」留空即可（本项目不请求任何网络域名）；
 4. 点击「编译」，模拟器里应看到竖屏游戏画面：顶部状态栏、砖阵、挡板；
-5. 真机预览：点击「预览」扫码，确认触摸拖动能控板、底部技能按钮可点。
+5. 真机预览：点击「预览」扫码，按仓库里的「真机自检清单」逐项确认。
+
+## 发布构建
+
+\`\`\`bash
+WECHAT_APPID=wx1234567890abcdef \
+WECHAT_REWARDED_AD_UNIT_ID=adunit-xxxxxxxxxxxxxxxx \
+npm run build:wechat:release
+\`\`\`
+
+发布构建会额外守门：AppID 与激励视频广告位只要还是占位符就直接失败。
 
 ## 合规要点（与 \`docs/04_WECHAT_ADAPTATION_AND_ROADMAP.md\` §2 对齐）
 
@@ -120,16 +140,29 @@ function formatKb(bytes: number): string {
   return `${(bytes / 1024).toFixed(2)}KB`;
 }
 
+/** 是否为发布构建（`--release` 或 `BF_RELEASE=1`）。 */
+const RELEASE_MODE = process.argv.includes('--release') || process.env.BF_RELEASE === '1';
+/** 小游戏 AppID（环境变量优先，缺省用游客占位）。 */
+const WECHAT_APPID = process.env.WECHAT_APPID?.trim() || WECHAT_PLACEHOLDER_APPID;
+/** 激励视频广告位 ID（环境变量优先，缺省用占位）。 */
+const WECHAT_AD_UNIT_ID =
+  process.env.WECHAT_REWARDED_AD_UNIT_ID?.trim() || WECHAT_PLACEHOLDER_AD_UNIT_ID;
+
 async function main(): Promise<void> {
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
 
   process.stdout.write('[build:wechat] 正在打包 src/wechat/main.ts → dist-wechat/game.js …\n');
+  process.stdout.write(
+    `[build:wechat] 模式：${RELEASE_MODE ? '发布（校验 AppID / 广告位）' : '开发（占位符）'}\n`,
+  );
   await build({
     configFile: false,
     logLevel: 'warn',
     define: {
       'process.env.NODE_ENV': '"production"',
+      // 注入激励视频广告位 ID（由 wechatPackConfig.resolveRewardedAdUnitId() 读取）。
+      __BF_WECHAT_AD_UNIT_ID__: JSON.stringify(WECHAT_AD_UNIT_ID),
     },
     build: {
       outDir,
@@ -159,7 +192,7 @@ async function main(): Promise<void> {
   await writeFile(gameJsonPath, `${JSON.stringify(GAME_JSON, null, 2)}\n`, 'utf8');
   await writeFile(
     resolve(outDir, 'project.config.json'),
-    `${JSON.stringify(PROJECT_CONFIG_JSON, null, 2)}\n`,
+    `${JSON.stringify({ ...PROJECT_CONFIG_JSON, appid: WECHAT_APPID }, null, 2)}\n`,
     'utf8',
   );
   await writeFile(resolve(outDir, 'README_WECHAT.md'), README, 'utf8');
@@ -192,6 +225,12 @@ async function main(): Promise<void> {
     parsedGameJson === undefined ? [] : collectGameJsonViolations(parsedGameJson);
   failures.push(...gameJsonViolations);
 
+  // 发布构建：AppID 与广告位必须是真实值（占位符直接判失败）。
+  const releaseViolations = RELEASE_MODE
+    ? collectReleaseViolations({ appid: WECHAT_APPID, rewardedAdUnitId: WECHAT_AD_UNIT_ID })
+    : [];
+  failures.push(...releaseViolations);
+
   process.stdout.write(`[build:wechat] game.js 体积：${formatKb(bytes)}\n`);
   process.stdout.write(
     `[build:wechat] 目标区间：${formatKb(TARGET_MIN_BYTES)} ~ ${formatKb(TARGET_MAX_BYTES)}\n`,
@@ -206,6 +245,13 @@ async function main(): Promise<void> {
       gameJsonViolations.length === 0 ? '无（通过）' : `命中（失败）${gameJsonViolations.length} 处`
     }\n`,
   );
+  if (RELEASE_MODE) {
+    process.stdout.write(
+      `[build:wechat] 发布配置（AppID / 广告位）：${
+        releaseViolations.length === 0 ? '已就绪（通过）' : `未就绪（失败）${releaseViolations.length} 处`
+      }\n`,
+    );
+  }
 
   if (failures.length > 0) {
     process.stderr.write('[build:wechat] ✗ 守门检查未通过：\n');

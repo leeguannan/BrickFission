@@ -14,10 +14,13 @@
  *   3. 本文件位于 `src/app/`（宿主层），**不进入 `src/game/core/`**，
  *      因此内核目录继续保持零宿主 API 依赖。
  */
-import { BALL_RADIUS } from '../game/core/constants.js';
+import { BALL_RADIUS, DROP_HALF_SIZE } from '../game/core/constants.js';
+import { findDrop } from '../game/core/DropSystem.js';
+import type { DropId, DropKind } from '../game/core/types.js';
 import type { Ball, GamePhase } from '../game/core/types.js';
 import type { BrickGrid } from '../game/core/BrickGrid.js';
 import type { GameEngine } from '../game/core/GameEngine.js';
+import type { DropSystem } from '../game/core/DropSystem.js';
 
 /** 渲染层调试计数快照（与 `Canvas2DRenderer.getDebugCounters()` 同构）。 */
 export interface E2EDebugCounters {
@@ -40,8 +43,6 @@ export interface E2ETestState {
   remainingBreakable: number;
   /** 挡板中心 X。 */
   paddleX: number;
-  /** 技能库存。 */
-  skills: { multiLaunchCount: number; tripleSplitCount: number };
   /** 金币数。 */
   coins: number;
   /** 渲染层调试计数。 */
@@ -106,6 +107,24 @@ export interface E2ETestState {
     levelId: string | null;
     shareCode: string | null;
   };
+  /**
+   * 局内掉落道具状态（只读）。
+   *
+   * `enabled` 表示本关是否开启掉落；`effects` 只列出**正在生效**的效果。
+   */
+  drops: {
+    enabled: boolean;
+    activeCapsuleCount: number;
+    activeEffectCount: number;
+    version: number;
+    effects: Array<{
+      id: string;
+      kind: DropKind;
+      stacks: number;
+      remainingSec: number;
+      durationSec: number;
+    }>;
+  };
 }
 
 /** 探针 API。 */
@@ -124,6 +143,15 @@ export interface E2ETestApi {
    * 只改运行时内存态，不写存档、不改金币。
    */
   triggerRogueChoice(): void;
+  /**
+   * 局内掉落道具：在挡板正上方落下一个**指定**道具的胶囊。
+   *
+   * 胶囊生成后由内核按真实物理下落，落到挡板上即被接住（与真实玩法同路径）。
+   * 需要本关已开启掉落（关卡配置 `mechanics.drops` 或调试参数 `?drops=1`）。
+   *
+   * @returns 是否成功生成胶囊。
+   */
+  catchDrop(id: DropId): boolean;
 }
 
 /** 探针宿主：由 `GameApp` 实现（全部为取值函数，随引擎重建保持实时）。 */
@@ -171,7 +199,6 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
   const api: E2ETestApi = {
     state(): E2ETestState {
       const engine = host.getEngine();
-      const inventory = engine.skillInventory;
       const counters = host.getDebugCounters();
       const fever = engine.feverSnapshot;
       const rogue = engine.rogueSnapshot;
@@ -187,10 +214,6 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
         activeBallCount: engine.activeBallCount,
         remainingBreakable: engine.remainingBreakable,
         paddleX: engine.paddle.x,
-        skills: {
-          multiLaunchCount: inventory.multiLaunchCount,
-          tripleSplitCount: inventory.tripleSplitCount,
-        },
         coins: host.getCoins(),
         debugCounters: {
           frameCount: counters.frameCount,
@@ -236,6 +259,27 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
             referenceTimeSec: info?.referenceTimeSec ?? null,
             levelId: info?.levelId ?? null,
             shareCode: info?.shareCode ?? null,
+          };
+        })(),
+        drops: (() => {
+          const snapshot = engine.dropSnapshot;
+          const effects: E2ETestState['drops']['effects'] = [];
+          for (const effect of snapshot.effects) {
+            if (effect.stacks <= 0) continue;
+            effects.push({
+              id: effect.id,
+              kind: effect.kind,
+              stacks: effect.stacks,
+              remainingSec: effect.remainingSec,
+              durationSec: effect.durationSec,
+            });
+          }
+          return {
+            enabled: snapshot.enabled,
+            activeCapsuleCount: snapshot.activeCapsuleCount,
+            activeEffectCount: snapshot.activeEffectCount,
+            version: snapshot.version,
+            effects,
           };
         })(),
       };
@@ -287,6 +331,25 @@ export function installE2EProbe(host: E2EProbeHost): E2ETestApi | null {
           return;
         }
       }
+    },
+
+    catchDrop(id: DropId): boolean {
+      const engine = host.getEngine();
+      const drops = (engine as unknown as { drops?: DropSystem }).drops;
+      if (!drops) return false;
+      const def = findDrop(id);
+      if (!def) return false;
+      const paddle = engine.paddle;
+      // 生成在挡板上沿正上方：内核按真实物理下落，下一帧即被接住。
+      const y = paddle.y - paddle.height * 0.5 - DROP_HALF_SIZE + 2;
+      if (!drops.forceSpawn(paddle.x, y, def.kind)) return false;
+      const snapshot = drops.state;
+      const capsule = snapshot.capsules[snapshot.activeCapsuleCount - 1];
+      if (!capsule) return false;
+      // forceSpawn 只按类别随机抽取，这里改写为指定道具。
+      capsule.drop = id;
+      capsule.kind = def.kind;
+      return true;
     },
   };
 

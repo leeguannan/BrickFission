@@ -31,6 +31,9 @@ import {
   CORE_PIERCE_COUNT,
   CORE_SKILL_CHARGE,
   DEATH_LINE_Y,
+  DROP_FIREBALL_RADIUS,
+  DROP_REGEN_SEC,
+  DROP_SAFETY_NET_MAX_CHARGES,
   ENDGAME_HOMING_DEG,
   ENDGAME_IDLE_SEC,
   ENDGAME_REMAINING_COUNT,
@@ -62,6 +65,8 @@ import {
   ROGUE_TRIGGER_RATIOS,
   ROTATION_DEFAULT_ROW,
   ROTATION_DEFAULT_SIZE,
+  SAFETY_NET_Y,
+  SKILL_CHARGE_EVERY_BRICKS,
   SKILL_REFILL_COUNT,
   SOFT_HOMING_STEEL_PROBE,
   SOFT_HOMING_TANGENT_FACTOR,
@@ -71,9 +76,13 @@ import {
 } from './constants.js';
 import { AimRaycaster } from './AimRaycaster.js';
 import { BrickGrid } from './BrickGrid.js';
+import { DropSystem } from './DropSystem.js';
+import { LaserSystem } from './LaserSystem.js';
 import { PhysicsEngine } from './PhysicsEngine.js';
 import type { PhysicsWorld } from './PhysicsEngine.js';
+import { RegenSystem } from './RegenSystem.js';
 import { RogueSystem } from './RogueSystem.js';
+import { SafetyNet, isSafetyNetEnabled } from './SafetyNet.js';
 import { SkillSystem } from './SkillSystem.js';
 import type { SkillContext, SkillUseResult } from './SkillSystem.js';
 import type {
@@ -81,13 +90,17 @@ import type {
   Ball,
   BossSnapshot,
   BrickCell,
+  DropId,
+  DropSnapshot,
   FeverSnapshot,
   GameEvent,
   GamePhase,
+  LaserSnapshot,
   LevelRuntimeConfig,
   Paddle,
   RogueBuffId,
   RogueSnapshot,
+  SafetyNetSnapshot,
   SkillInventory,
 } from './types.js';
 
@@ -188,6 +201,45 @@ export class GameEngine implements PhysicsWorld {
   /** 旋转靶心是否已在本局触发过（用于标记砖层需要整层重绘）。 */
   private brickLayoutDirty = false;
 
+  /* --- 裂变试炼（Step 4）：激光挡板 / 能量护网 / 再生护盾 --- */
+  /** 激光挡板（仅当关卡显式配置 `mechanics.laserEvery` 时启用）。 */
+  private readonly laser: LaserSystem;
+  /** 能量护网（仅当关卡显式配置 `mechanics.safetyNet` 时启用）。 */
+  private readonly safetyNet: SafetyNet;
+  /** 再生护盾（仅当关卡显式配置 `mechanics.regenSec` 时启用）。 */
+  private readonly regen: RegenSystem;
+  /** 激光快照缓存（每帧零分配：原地改字段，不重建对象）。 */
+  private readonly laserSnapshotCache: LaserSnapshot = {
+    enabled: false,
+    charge: 0,
+    every: 0,
+    damage: 1,
+    shots: 0,
+  };
+  /** 护网快照缓存（每帧零分配）。 */
+  private readonly safetyNetSnapshotCache: SafetyNetSnapshot = {
+    enabled: false,
+    charges: 0,
+    maxCharges: 0,
+    y: 0,
+  };
+
+  /* --- 局内掉落道具（奖励 / 惩罚）--- */
+  /** 掉落系统（关卡未配置 `mechanics.drops` 时不生效）。 */
+  private readonly drops: DropSystem;
+  /** 掉落道具「激光挡板」专用的激光系统（与关卡机制的那一套互不干扰）。 */
+  private readonly dropLaser: LaserSystem;
+  /** 掉落道具「砖块再生」专用的再生系统。 */
+  private readonly dropRegen: RegenSystem;
+  /** 已应用到场上球的掉落球速倍率（用于按比例换算，避免重复缩放）。 */
+  private appliedDropSpeedScale = 1;
+  /** 已应用到场上球的掉落半径倍率。 */
+  private appliedDropRadiusScale = 1;
+  /** 保底掉落计数：每击碎 `SKILL_CHARGE_EVERY_BRICKS` 块砖必掉一个奖励胶囊。 */
+  private bricksSincePity = 0;
+  /** 爆裂球连锁保护：爆炸引发的击碎不再触发新的爆炸。 */
+  private fireballDepth = 0;
+
   constructor(options: GameEngineOptions) {
     this.level = options.level;
     this.rng = options.rng ?? Math.random;
@@ -196,6 +248,8 @@ export class GameEngine implements PhysicsWorld {
     this.physics = new PhysicsEngine(this, {
       maxBalls: options.maxBalls,
       rng: this.rng,
+      // 能量护网未开启时，热路径只多一次布尔判断（逐帧行为与改动前一致）。
+      safetyNetEnabled: isSafetyNetEnabled(options.level.mechanics?.safetyNet),
     });
     this.initialSkills = {
       multiLaunchCount: options.initialSkills?.multiLaunchCount ?? options.level.initialSkills?.multiLaunchCount ?? 0,
@@ -217,7 +271,14 @@ export class GameEngine implements PhysicsWorld {
       paddle: this.paddle,
       balls: this.physics.balls,
       maxBalls: this.physics.maxBalls,
-      spawnBall: (x, y, vx, vy, radius) => this.physics.spawnBall(x, y, vx, vy, radius),
+      spawnBall: (x, y, vx, vy, radius) =>
+        this.physics.spawnBall(
+          x,
+          y,
+          vx,
+          vy,
+          radius === BALL_RADIUS ? this.currentBallRadius : radius,
+        ),
       emit: (event) => this.emit(event),
     };
 
@@ -227,6 +288,58 @@ export class GameEngine implements PhysicsWorld {
       rng: this.rng,
     });
     this.scanBossCells();
+
+    // 裂变试炼（Step 4）：三个机制默认关闭，仅显式配置对应 mechanics 时启用。
+    this.laser = new LaserSystem(
+      {
+        every: options.level.mechanics?.laserEvery,
+        damage: options.level.mechanics?.laserDamage,
+      },
+      {
+        grid: () => this.grid,
+        paddle: () => this.paddle,
+        emit: (event) => this.emit(event),
+        damageBrick: (col, row, damage) => this.applyLaserDamage(col, row, damage),
+      },
+    );
+    this.safetyNet = new SafetyNet(options.level.mechanics?.safetyNet, {
+      emit: (event) => this.emit(event),
+    });
+    this.regen = new RegenSystem(
+      {
+        regenSec: options.level.mechanics?.regenSec,
+        cols: this.grid.cols,
+        rows: this.grid.rows,
+      },
+      {
+        grid: () => this.grid,
+        emit: (event) => this.emit(event),
+      },
+    );
+    this.safetyNetSnapshotCache.y = SAFETY_NET_Y;
+
+    // 局内掉落道具：关卡未配置 `mechanics.drops` 时整体不生效。
+    this.drops = new DropSystem(options.level.mechanics?.drops, this.rng, {
+      emit: (event) => this.emit(event),
+      applyInstant: (drop) => this.applyInstantDrop(drop),
+    });
+    this.dropLaser = new LaserSystem(
+      { every: 1, damage: 1 },
+      {
+        grid: () => this.grid,
+        paddle: () => this.paddle,
+        emit: (event) => this.emit(event),
+        damageBrick: (col, row, damage) =>
+          this.applyLaserDamage(col, row, damage + Math.max(0, this.drops.laserStacks() - 1)),
+      },
+    );
+    this.dropRegen = new RegenSystem(
+      { regenSec: DROP_REGEN_SEC, cols: this.grid.cols, rows: this.grid.rows },
+      {
+        grid: () => this.grid,
+        emit: (event) => this.emit(event),
+      },
+    );
   }
 
   /**
@@ -406,6 +519,55 @@ export class GameEngine implements PhysicsWorld {
     return this.rogue.enabled;
   }
 
+  /**
+   * 激光挡板快照（裂变试炼 · Step 4）。
+   *
+   * 返回**缓存对象**：字段原地更新，不重建实例（主循环每帧零分配）。
+   */
+  get laserSnapshot(): LaserSnapshot {
+    const snapshot = this.laserSnapshotCache;
+    snapshot.enabled = this.laser.enabled;
+    snapshot.charge = this.laser.currentCharge;
+    snapshot.every = this.laser.every;
+    snapshot.damage = this.laser.damage;
+    snapshot.shots = this.laser.shotCount;
+    return snapshot;
+  }
+
+  /**
+   * 能量护网快照（裂变试炼 · Step 4）。
+   *
+   * 返回**缓存对象**：字段原地更新，不重建实例（主循环每帧零分配）。
+   */
+  get safetyNetSnapshot(): SafetyNetSnapshot {
+    const snapshot = this.safetyNetSnapshotCache;
+    snapshot.enabled = this.safetyNet.active;
+    snapshot.charges = this.safetyNet.remainingCharges;
+    snapshot.maxCharges = Math.max(this.safetyNet.maxCharges, this.safetyNet.remainingCharges);
+    snapshot.y = SAFETY_NET_Y;
+    return snapshot;
+  }
+
+  /** 掉落道具快照（只读，零分配）。 */
+  get dropSnapshot(): DropSnapshot {
+    return this.drops.state;
+  }
+
+  /** 挡板此刻是否处于「间歇隐身」的隐身段（渲染层据此隐藏挡板）。 */
+  get paddleHidden(): boolean {
+    return this.drops.paddleHidden(this.elapsedSec);
+  }
+
+  /** 护网此刻是否有充能（物理层热路径用）。 */
+  safetyNetActive(): boolean {
+    return this.safetyNet.active;
+  }
+
+  /** 当前球半径（叠加掉落道具的巨型球 / 微型球）。 */
+  get currentBallRadius(): number {
+    return BALL_RADIUS * this.appliedDropRadiusScale;
+  }
+
   /** Boss 是否处于激活状态。 */
   get bossIsActive(): boolean {
     return this.bossActive;
@@ -437,7 +599,9 @@ export class GameEngine implements PhysicsWorld {
   /** 设置挡板目标 X（会被夹紧到墙内）。 */
   setPaddleTargetX(x: number): void {
     const half = this.paddle.width * 0.5;
-    this.paddle.targetX = clamp(x, WALL_LEFT + half, WALL_RIGHT - half);
+    // 惩罚「反向控制」：以战区中线为轴做镜像（手指往右，挡板往左）。
+    const target = this.drops.reverseControl() ? WALL_LEFT + WALL_RIGHT - x : x;
+    this.paddle.targetX = clamp(target, WALL_LEFT + half, WALL_RIGHT - half);
   }
 
   /** 设置瞄准角（度，自动夹紧到 [-72°, +72°]）。 */
@@ -477,7 +641,7 @@ export class GameEngine implements PhysicsWorld {
     const rad = (this.aimAngleDeg * Math.PI) / 180;
     const vx = BASE_BALL_SPEED * Math.sin(rad);
     const vy = -BASE_BALL_SPEED * Math.cos(rad);
-    const ball = this.physics.spawnBall(docked.x, docked.y, vx, vy, BALL_RADIUS);
+    const ball = this.physics.spawnBall(docked.x, docked.y, vx, vy, this.currentBallRadius);
     if (!ball) return false;
     this.phase = 'PLAYING';
     this.elapsedSec = 0;
@@ -506,7 +670,7 @@ export class GameEngine implements PhysicsWorld {
         y,
         BASE_BALL_SPEED * Math.sin(rad),
         -BASE_BALL_SPEED * Math.cos(rad),
-        BALL_RADIUS,
+        this.currentBallRadius,
       );
     }
   }
@@ -566,7 +730,7 @@ export class GameEngine implements PhysicsWorld {
       const rad = (angleDeg * Math.PI) / 180;
       const vx = BASE_BALL_SPEED * Math.sin(rad);
       const vy = -BASE_BALL_SPEED * Math.cos(rad);
-      const ball = this.physics.spawnBall(docked.x, docked.y, vx, vy, BALL_RADIUS);
+      const ball = this.physics.spawnBall(docked.x, docked.y, vx, vy, this.currentBallRadius);
       if (!ball) break;
       spawned += 1;
     }
@@ -618,6 +782,10 @@ export class GameEngine implements PhysicsWorld {
       this.physics.step(FIXED_DT);
       this.skills.update(FIXED_DT);
       this.updateFever(FIXED_DT);
+      // 再生护盾（裂变试炼）：未开启时是一次布尔短路，行为与改动前一致。
+      this.regen.update(FIXED_DT);
+      // 掉落道具：胶囊下落 / 接取 / 效果倒计时（未开启时整段短路）。
+      this.updateDrops(FIXED_DT);
       this.elapsedSec += FIXED_DT;
       this.idleBrickSec += FIXED_DT;
       this.checkOutcome();
@@ -753,9 +921,15 @@ export class GameEngine implements PhysicsWorld {
 
   /** 挡板平滑跟随（targetX → x，受最大跟随速度限制）。 */
   private updatePaddle(dt: number): void {
+    // 掉落道具：宽度（加宽 / 变短）每帧按层数重算，避免与词条宽度互相覆盖。
+    const rogueWidth = PADDLE_WIDTH + ROGUE_PADDLE_WIDTH_PER_STACK * this.rogue.stacksOf('PADDLE_WIDE');
+    const width = this.drops.clampPaddleWidth(Math.min(ROGUE_PADDLE_WIDTH_MAX, rogueWidth));
+    if (width !== this.paddle.width) this.paddle.width = width;
+
     const diff = this.paddle.targetX - this.paddle.x;
     if (diff === 0) return;
-    const maxStep = PADDLE_FOLLOW_SPEED * dt;
+    // 惩罚「打滑」：跟随速度按层数打折。
+    const maxStep = PADDLE_FOLLOW_SPEED * this.drops.paddleFollowScale() * dt;
     if (Math.abs(diff) <= maxStep) {
       this.paddle.x = this.paddle.targetX;
     } else {
@@ -763,6 +937,173 @@ export class GameEngine implements PhysicsWorld {
     }
     const half = this.paddle.width * 0.5;
     this.paddle.x = clamp(this.paddle.x, WALL_LEFT + half, WALL_RIGHT - half);
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 局内掉落道具（奖励 / 惩罚）                                        */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 掉落系统每帧推进：胶囊下落 / 接取 / 效果倒计时 + 派生参数落地。
+   *
+   * 未开启掉落时只有一次布尔短路，不改变既有帧行为。
+   */
+  private updateDrops(dt: number): void {
+    if (!this.drops.enabled) return;
+    this.drops.update(dt, this.paddle);
+    this.applyDropBallScales();
+
+    if (this.drops.magnetAccel() > 0) this.applyMagnet(dt);
+    if (this.drops.regenStacks() > 0) this.dropRegen.update(dt);
+  }
+
+  /**
+   * 把掉落道具的球速 / 球半径倍率同步到场上所有球。
+   *
+   * 只在倍率**变化**时按比例换算（`new / old`），因此同一效果反复刷新不会重复缩放；
+   * 新生成的球在 `ballSpeedMultiplier()` / `currentBallRadius` 里直接取当前值。
+   */
+  private applyDropBallScales(): void {
+    const speedScale = this.drops.ballSpeedScale();
+    if (speedScale !== this.appliedDropSpeedScale) {
+      const ratio = speedScale / this.appliedDropSpeedScale;
+      this.appliedDropSpeedScale = speedScale;
+      if (Number.isFinite(ratio) && ratio > 0) {
+        const balls = this.physics.balls;
+        for (let i = 0; i < balls.length; i++) {
+          const ball = balls[i];
+          if (ball && ball.active) {
+            ball.vx *= ratio;
+            ball.vy *= ratio;
+          }
+        }
+      }
+    }
+
+    const radiusScale = this.drops.ballRadiusScale();
+    if (radiusScale !== this.appliedDropRadiusScale) {
+      const ratio = radiusScale / this.appliedDropRadiusScale;
+      this.appliedDropRadiusScale = radiusScale;
+      if (Number.isFinite(ratio) && ratio > 0) {
+        const balls = this.physics.balls;
+        for (let i = 0; i < balls.length; i++) {
+          const ball = balls[i];
+          if (ball && ball.active) ball.radius = BALL_RADIUS * radiusScale;
+        }
+      }
+    }
+  }
+
+  /** 奖励「磁力护板」：球在挡板上方且向下飞时，把水平速度拉向挡板中心。 */
+  private applyMagnet(dt: number): void {
+    const accel = this.drops.magnetAccel();
+    const range = this.drops.magnetRange;
+    const top = this.paddle.y - this.paddle.height * 0.5;
+    const balls = this.physics.balls;
+    for (let i = 0; i < balls.length; i++) {
+      const ball = balls[i];
+      if (!ball || !ball.active) continue;
+      if (!(ball.vy > 0)) continue;
+      const dy = top - ball.y;
+      if (dy < -ball.radius || dy > range) continue;
+      const dx = this.paddle.x - ball.x;
+      if (dx === 0) continue;
+      const step = Math.min(Math.abs(dx), accel * dt);
+      ball.x += Math.sign(dx) * step;
+      // 速度方向同步微调，避免位置被拉回后又被原速度带走。
+      const speed = Math.hypot(ball.vx, ball.vy);
+      if (speed > ANGLE_EPSILON) {
+        ball.vx += Math.sign(dx) * step * 6;
+        const next = Math.hypot(ball.vx, ball.vy);
+        if (next > ANGLE_EPSILON) {
+          ball.vx = (ball.vx / next) * speed;
+          ball.vy = (ball.vy / next) * speed;
+        }
+      }
+    }
+  }
+
+  /**
+   * 奖励「爆裂球」：砖块被击碎时波及周围 `DROP_FIREBALL_RADIUS` 格。
+   *
+   * 爆炸引发的击碎**不会**再次触发爆炸（`fireballDepth` 保护），杜绝无限连锁。
+   */
+  private explodeFireball(col: number, row: number, damage: number): void {
+    this.fireballDepth++;
+    try {
+      for (let dr = -DROP_FIREBALL_RADIUS; dr <= DROP_FIREBALL_RADIUS; dr++) {
+        for (let dc = -DROP_FIREBALL_RADIUS; dc <= DROP_FIREBALL_RADIUS; dc++) {
+          if (dc === 0 && dr === 0) continue;
+          const tc = col + dc;
+          const tr = row + dr;
+          if (!this.grid.contains(tc, tr)) continue;
+          const cell = this.grid.at(tc, tr);
+          if (!cell || cell.role === 'EMPTY' || cell.role === 'STEEL') continue;
+          const role = cell.role;
+          const colorIndex = cell.colorIndex;
+          const rect = this.grid.cellRect(tc, tr);
+          const result = this.grid.damage(tc, tr, damage);
+          if (!result.damaged) continue;
+          this.onBrickDamaged(tc, tr, damage, result.hp, result.destroyed);
+          if (result.destroyed) {
+            this.onBrickDestroyed(tc, tr);
+            if (role === 'BOMB' || role === 'PRISM' || role === 'CORE') {
+              this.onSpecialBrickDestroyed(
+                role,
+                tc,
+                tr,
+                rect.x + rect.width * 0.5,
+                rect.y + rect.height * 0.5,
+                0,
+                -1,
+              );
+            }
+          }
+          this.emit({
+            type: 'BRICK_HIT',
+            col: tc,
+            row: tr,
+            x: rect.x + rect.width * 0.5,
+            y: rect.y + rect.height * 0.5,
+            color: brickColorAt(colorIndex),
+            destroyed: result.destroyed,
+            combo: this.combo,
+          });
+        }
+      }
+    } finally {
+      this.fireballDepth--;
+    }
+  }
+
+  /**
+   * 瞬发掉落道具的结算（由 `DropSystem` 在接住胶囊时回调）。
+   *
+   * 持续类道具不在这里处理 —— 它们由 `DropSystem` 自己维护层数与计时。
+   */
+  private applyInstantDrop(drop: DropId): void {
+    switch (drop) {
+      case 'MULTI_LAUNCH': {
+        this.skills.grantInventory('MULTI_LAUNCH', 1);
+        this.useMultiLaunch();
+        break;
+      }
+      case 'TRIPLE_SPLIT': {
+        this.skills.grantInventory('TRIPLE_SPLIT', 1);
+        this.useTripleSplit();
+        break;
+      }
+      case 'SAFETY_NET': {
+        this.safetyNet.addCharges(1, DROP_SAFETY_NET_MAX_CHARGES);
+        break;
+      }
+      case 'FEVER': {
+        this.activateFever();
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -975,6 +1316,9 @@ export class GameEngine implements PhysicsWorld {
         const result = this.grid.damage(tc, tr, BOMB_BLAST_DAMAGE);
         if (!result.damaged) continue;
 
+        // 再生护盾（裂变试炼）：被爆破波及但未碎的砖同样启动 / 重置再生计时。
+        this.regen.noteDamage(tc, tr);
+
         this.blastAffected.count++;
         if (result.destroyed) {
           this.onBrickDestroyed(tc, tr);
@@ -1017,7 +1361,7 @@ export class GameEngine implements PhysicsWorld {
       const angle = baseAngle + sign * spread;
       const nvx = Math.sin(angle) * speed;
       const nvy = -Math.cos(angle) * speed;
-      const ball = this.physics.spawnBall(x, y, nvx, nvy, BALL_RADIUS);
+      const ball = this.physics.spawnBall(x, y, nvx, nvy, this.currentBallRadius);
       if (ball) spawned++;
       else overflow++;
     }
@@ -1032,9 +1376,14 @@ export class GameEngine implements PhysicsWorld {
    * 核心砖奖励：随机发放一次技能充能，并给场上所有活跃球附加穿透力。
    */
   private grantCoreBonus(x: number, y: number): void {
-    const skill: 'MULTI_LAUNCH' | 'TRIPLE_SPLIT' = this.rng() < 0.5 ? 'MULTI_LAUNCH' : 'TRIPLE_SPLIT';
-    const total = this.grantSkill(skill, CORE_SKILL_CHARGE);
-    this.emit({ type: 'CORE_GRANTED', skill, total, x, y });
+    if (this.drops.enabled) {
+      // 掉落系统开启时，核心砖改为「必掉一个奖励胶囊」。
+      this.drops.forceSpawn(x, y, 'REWARD');
+    } else {
+      const skill: 'MULTI_LAUNCH' | 'TRIPLE_SPLIT' = this.rng() < 0.5 ? 'MULTI_LAUNCH' : 'TRIPLE_SPLIT';
+      const total = this.grantSkill(skill, CORE_SKILL_CHARGE);
+      this.emit({ type: 'CORE_GRANTED', skill, total, x, y });
+    }
 
     const balls = this.physics.balls;
     for (let i = 0; i < balls.length; i++) {
@@ -1093,6 +1442,91 @@ export class GameEngine implements PhysicsWorld {
   }
 
   /* ---------------------------------------------------------------- */
+  /* 裂变试炼（Step 4）：激光挡板 / 能量护网 / 再生护盾                  */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 球与挡板碰撞回调（激光挡板充能）。
+   *
+   * 与 `PADDLE_HIT` 事件同一处触发：每次接球计数 +1，
+   * 累计到 `mechanics.laserEvery` 时发射一次双束激光。
+   */
+  onPaddleCollision(): void {
+    this.laser.onPaddleCollision();
+    // 掉落道具「激光挡板」：生效期间每次接球都发射（与关卡机制的那一套互不干扰）。
+    if (this.drops.laserStacks() > 0) this.dropLaser.onPaddleCollision();
+  }
+
+  /**
+   * 球越过能量护网线（能量护网接球）。
+   *
+   * @returns true 表示球已被护网弹回（物理层据此跳过出界判定）。
+   */
+  onSafetyNetCross(ball: Ball): boolean {
+    return this.safetyNet.tryCatch(ball);
+  }
+
+  /**
+   * 激光伤害结算（裂变试炼 · 激光挡板）。
+   *
+   * 走**现有的砖块扣血管线**，因此：
+   *   - 炸弹砖被激光打碎会照常引爆；
+   *   - 核心砖被激光打碎会照常充能技能并给场上球附加穿透；
+   *   - Boss 本体被激光打中会掉血、推进阶段（护盾照常吸收）；
+   *   - 击碎后照常派发 `BRICK_HIT`（渲染层的脏砖更新由此产出）。
+   *
+   * 与球体碰撞伤害的差异（刻意为之）：
+   *   - **不增加连击**（连击是物理层的计数，激光完全不碰它）；
+   *   - **不增加 Fever 能量**（Fever 只在精准接球时累计）；
+   *   - 不套用 Fever 伤害倍率（激光伤害是固定值，避免正反馈失控）。
+   *
+   * @returns 是否真的造成了伤害。
+   */
+  private applyLaserDamage(col: number, row: number, damage: number): boolean {
+    const cell = this.grid.at(col, row);
+    if (!cell || cell.role === 'EMPTY' || cell.role === 'STEEL') return false;
+    const role = cell.role;
+    const colorIndex = cell.colorIndex;
+
+    // 溢出伤害倍率（技能溢出）照常生效；Fever 倍率不作用于激光。
+    const base = this.damageMultiplier();
+    const raw = Math.max(1, Math.round(damage * base));
+    // Boss 护盾照常吸收一部分伤害。
+    const absorbed = this.bossShieldAbsorb(col, row, raw);
+    const dealt = Math.max(0, raw - absorbed);
+
+    const result = this.grid.damage(col, row, dealt);
+    if (!result.damaged) return false;
+
+    const rect = this.grid.cellRect(col, row);
+    const cx = rect.x + rect.width * 0.5;
+    const cy = rect.y + rect.height * 0.5;
+
+    // Boss 血量 / 阶段反馈 + 再生护盾计时。
+    this.onBrickDamaged(col, row, dealt, result.hp, result.destroyed);
+    if (result.destroyed) {
+      // 技能充能 + 三选一触发判定。
+      this.onBrickDestroyed(col, row);
+      if (role === 'BOMB' || role === 'PRISM' || role === 'CORE') {
+        // 激光竖直向上：棱镜子球沿「正上方 ±16°」分裂。
+        this.onSpecialBrickDestroyed(role, col, row, cx, cy, 0, -1);
+      }
+    }
+
+    this.emit({
+      type: 'BRICK_HIT',
+      col,
+      row,
+      x: cx,
+      y: cy,
+      color: brickColorAt(colorIndex),
+      destroyed: result.destroyed,
+      combo: this.combo,
+    });
+    return true;
+  }
+
+  /* ---------------------------------------------------------------- */
   /* PhysicsWorld 实现                                                 */
   /* ---------------------------------------------------------------- */
 
@@ -1103,7 +1537,8 @@ export class GameEngine implements PhysicsWorld {
    * 生效，语义与「技能溢出全局生效」不同，混在一起会让物理层无法区分。
    */
   damageMultiplier(): number {
-    return this.skills.damageMultiplier;
+    // 掉落道具的伤害倍率与技能溢出倍率取较大者（避免两个来源相乘失控）。
+    return Math.max(this.skills.damageMultiplier, this.drops.damageMultiplier());
   }
 
   /**
@@ -1129,9 +1564,38 @@ export class GameEngine implements PhysicsWorld {
     }
   }
 
-  /** 砖块被击碎：推进技能充能 + 词条触发判定。 */
+  /** 砖块被击碎：掉落判定 + 穿透 / 爆裂 + 词条触发判定。 */
   onBrickDestroyed(col: number, row: number): void {
-    this.skills.notifyBrickDestroyed(1, (event) => this.emit(event));
+    if (this.drops.enabled) {
+      const rect = this.grid.cellRect(col, row);
+      const cx = rect.x + rect.width * 0.5;
+      const cy = rect.y + rect.height * 0.5;
+      this.drops.notifyBrickDestroyed(cx, cy);
+
+      // 保底：每击碎 SKILL_CHARGE_EVERY_BRICKS 块砖必掉一个奖励胶囊
+      //（替代原先「自动充能技能库存」的规则 —— 技能已全部改为局内掉落）。
+      this.bricksSincePity += 1;
+      if (this.bricksSincePity >= SKILL_CHARGE_EVERY_BRICKS) {
+        this.bricksSincePity = 0;
+        this.drops.forceSpawn(cx, cy, 'REWARD');
+      }
+
+      // 奖励「穿透力场」：每击碎一块砖给场上球追加穿透次数。
+      const fieldPierce = this.drops.piercePerBrick();
+      if (fieldPierce > 0) {
+        const balls = this.physics.balls;
+        for (let i = 0; i < balls.length; i++) {
+          const ball = balls[i];
+          if (ball && ball.active) ball.pierceCount += fieldPierce;
+        }
+      }
+
+      // 奖励「爆裂球」：波及周围 3×3（连锁保护见 fireballDepth）。
+      const fireDamage = this.drops.fireballDamage();
+      if (fireDamage > 0 && this.fireballDepth === 0) {
+        this.explodeFireball(col, row, fireDamage);
+      }
+    }
 
     // 词条「穿透强化」：每次击碎砖块给场上球追加穿透次数。
     const pierceStacks = this.rogue.stacksOf('PIERCE_PLUS');
@@ -1201,6 +1665,10 @@ export class GameEngine implements PhysicsWorld {
    * 仅当受击的是 Boss 本体砖时才更新快照并派发 `BOSS_HIT`。
    */
   onBrickDamaged(col: number, row: number, _damage: number, _hp: number, destroyed: boolean): void {
+    // 再生护盾（裂变试炼）：受伤（未碎）的砖启动 / 重置再生计时；
+    // 已碎的砖（role 已变 EMPTY）在这里清除计时。
+    this.regen.noteDamage(col, row);
+    if (this.drops.regenStacks() > 0) this.dropRegen.noteDamage(col, row);
     if (!this.bossActive) return;
     const cell = this.grid.at(col, row);
     if (!cell || !this.isBossCell(cell)) return;
@@ -1252,7 +1720,8 @@ export class GameEngine implements PhysicsWorld {
    * 只影响**新生成**的球，避免中途改写场上已有球的速度模型。
    */
   ballSpeedMultiplier(): number {
-    return this.rogueBallSpeedMultiplier();
+    // 词条只作用于新球；掉落道具的减速 / 加速对场上球按比例换算（见 applyDropBallScales）。
+    return this.rogueBallSpeedMultiplier() * this.drops.ballSpeedScale();
   }
 
   /** 撞击墙面或挡板：残局软追踪。 */
@@ -1312,6 +1781,20 @@ export class GameEngine implements PhysicsWorld {
     this.rotationAccumDeg = 0;
     this.brickLayoutDirty = false;
     this.scanBossCells();
+
+    // 裂变试炼（Step 4）：激光计数、护网充能、再生计时全部复位。
+    this.laser.reset();
+    this.safetyNet.reset();
+    this.regen.reset();
+
+    // 局内掉落道具：胶囊、效果与派生倍率全部复位。
+    this.drops.reset();
+    this.dropLaser.reset();
+    this.dropRegen.reset();
+    this.appliedDropSpeedScale = 1;
+    this.appliedDropRadiusScale = 1;
+    this.bricksSincePity = 0;
+    this.fireballDepth = 0;
   }
 }
 

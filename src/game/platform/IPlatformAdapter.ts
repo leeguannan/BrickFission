@@ -22,6 +22,14 @@ export interface PlayerSaveData {
   muted: boolean;
   /** 每关最佳通关耗时（为后续竞速榜做准备）。 */
   bestTimesSec: Record<string, number>;
+  /** 每关最佳星级（1~3；未通关为 0 / 缺省）。 */
+  stars: Record<string, number>;
+  /** 背景音乐是否静音（与 `muted` 的音效开关分离）。 */
+  musicMuted: boolean;
+  /** 是否开启触感反馈（震动）。 */
+  haptics: boolean;
+  /** 新手引导是否已完成（完成后不再自动弹出；设置里可重看）。 */
+  tutorialDone: boolean;
 }
 
 /** 激励广告位语义。 */
@@ -75,5 +83,9 @@ export function createDefaultSaveData(): PlayerSaveData {
     coins: 0,
     muted: false,
     bestTimesSec: {},
+    stars: {},
+    musicMuted: false,
+    haptics: true,
+    tutorialDone: false,
   };
 }

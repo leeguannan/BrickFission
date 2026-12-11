@@ -2,7 +2,9 @@
  * 《碎砖大裂变》(Brick Fission) — 商业化进度规则单测（Milestone 4）
  *
  * 覆盖 `src/game/platform/Progression.ts`：
- *   存档规范化 / 皮肤解锁与试用 / 过关结算金币 / 关卡解锁 / 技能库存 / 最佳秒数。
+ *   存档规范化 / 皮肤解锁与试用 / 过关结算金币 / 关卡解锁 / 最佳秒数。
+ *
+ * 技能补给已下线：存档里的技能库存字段**读时忽略**，相关库存 API 已移除。
  *
  * 纯逻辑测试：不触碰任何宿主环境 API。
  */
@@ -19,11 +21,8 @@ import {
   canTrialSkin,
   clearRewardCoins,
   consumeSkillCredit,
-  consumeSkillStock,
   findSkin,
   grantClearReward,
-  grantSkillStock,
-  impliedExtraStock,
   isSkinUnlocked,
   normalizeSaveData,
   recordBestTime,
@@ -37,8 +36,6 @@ describe('platform / 存档规范化', () => {
     const save = normalizeSaveData(null);
     assert.equal(save.unlockedLevel, 1);
     assert.equal(save.coins, 0);
-    assert.equal(save.multiLaunchStock, 3);
-    assert.equal(save.tripleSplitStock, 2);
     assert.equal(save.muted, false);
   });
 
@@ -46,19 +43,25 @@ describe('platform / 存档规范化', () => {
     const save = normalizeSaveData({
       unlockedLevel: -3,
       coins: Number.NaN,
-      multiLaunchStock: 'abc',
-      tripleSplitStock: 2.9,
       unlockedSkins: ['not-a-skin', 'bamboo_green'],
       selectedPaddleSkin: 'not-a-skin',
       bestTimesSec: { a: -1, b: 12.5, c: 'x' },
     });
     assert.equal(save.unlockedLevel, 1);
     assert.equal(save.coins, 0);
-    assert.equal(save.multiLaunchStock, 3);
-    assert.equal(save.tripleSplitStock, 2);
     assert.ok(save.unlockedSkins.includes(DEFAULT_SKIN_ID));
     assert.equal(save.selectedPaddleSkin, DEFAULT_SKIN_ID);
     assert.deepEqual(save.bestTimesSec, { b: 12.5 });
+  });
+
+  it('旧存档里的技能库存被忽略（技能改为局内掉落，读时不再采纳）', () => {
+    const save = normalizeSaveData({
+      saveVersion: SAVE_VERSION,
+      multiLaunchStock: 99,
+      tripleSplitStock: 42,
+    });
+    assert.equal(save.multiLaunchStock, createDefaultSaveData().multiLaunchStock);
+    assert.equal(save.tripleSplitStock, createDefaultSaveData().tripleSplitStock);
   });
 
   it('旧存档（无 saveVersion）迁移：多余皮肤被回收为仅基础皮肤', () => {
@@ -155,27 +158,12 @@ describe('platform / 过关结算金币', () => {
   });
 });
 
-describe('platform / 关卡解锁与技能库存', () => {
+describe('platform / 关卡解锁', () => {
   it('解锁下一关只增不减', () => {
     const save = createDefaultSaveData();
     assert.equal(unlockNextLevel(save, 0), 2);
     assert.equal(unlockNextLevel(save, 0), 2);
     assert.equal(unlockNextLevel(save, 4), 6);
-  });
-
-  it('消耗技能库存：库存为 0 时拒绝', () => {
-    const save = createDefaultSaveData();
-    save.multiLaunchStock = 1;
-    assert.equal(consumeSkillStock(save, 'multiLaunchStock'), true);
-    assert.equal(save.multiLaunchStock, 0);
-    assert.equal(consumeSkillStock(save, 'multiLaunchStock'), false);
-  });
-
-  it('发放技能库存累加', () => {
-    const save = createDefaultSaveData();
-    const total = grantSkillStock(save, 'tripleSplitStock', 2);
-    assert.equal(total, save.tripleSplitStock);
-    assert.equal(save.tripleSplitStock, 4);
   });
 });
 
@@ -198,7 +186,7 @@ describe('platform / 最佳秒数', () => {
   });
 });
 
-describe('platform / 技能额度记账（本关配额 vs 全局额外库存）', () => {
+describe('platform / 技能额度记账（过渡期保留：微信外壳仍在调用）', () => {
   it('优先消耗本关配额，不动全局额外库存', () => {
     const next = consumeSkillCredit({ quota: 3, extra: 2 });
     assert.equal(next.quota, 2);
@@ -246,13 +234,5 @@ describe('platform / 技能额度记账（本关配额 vs 全局额外库存）'
     const rebuilt = { quota: 3, extra: state.extra };
     assert.equal(rebuilt.quota, 3);
     assert.equal(rebuilt.extra, 0);
-  });
-
-  it('impliedExtraStock 只给出校验上界（引擎库存 - 本关配额）', () => {
-    assert.equal(impliedExtraStock(5, 3), 2);
-    assert.equal(impliedExtraStock(2, 3), 0);
-    assert.equal(impliedExtraStock(5, 0), 5);
-    assert.equal(impliedExtraStock(Number.NaN, 3), 0);
-    assert.equal(impliedExtraStock(5, Number.NaN), 5);
   });
 });

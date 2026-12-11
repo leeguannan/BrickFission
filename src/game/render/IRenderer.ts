@@ -10,10 +10,13 @@ import type {
   Ball,
   BossSnapshot,
   BrickCell,
+  DropSnapshot,
   FeverSnapshot,
   GamePhase,
+  LaserSnapshot,
   Paddle,
   RogueSnapshot,
+  SafetyNetSnapshot,
 } from '../core/types.js';
 import type { AnyCanvas } from '../platform/AnyCanvas.js';
 
@@ -25,6 +28,12 @@ export interface DirtyBrickUpdate {
   cell: BrickCell;
   /** 本次更新是否伴随击碎（用于触发粒子）。 */
   destroyed: boolean;
+  /**
+   * 是否播放「受击闪白」（缺省 true）。
+   *
+   * 再生回血这类**非受击**的外观变化传 false：格子照常重绘，但不闪白、不溅火花。
+   */
+  flash?: boolean;
 }
 
 /**
@@ -68,6 +77,19 @@ export interface GameSnapshot {
    * `pending` 为 true 时渲染层绘制三选一卡片弹窗。
    */
   rogue?: RogueSnapshot;
+  /** 裂变试炼：激光挡板状态（可选字段，缺省视为未开启）。 */
+  laser?: LaserSnapshot;
+  /** 裂变试炼：能量护网状态（可选字段，缺省视为未开启）。 */
+  safetyNet?: SafetyNetSnapshot;
+  /** 局内掉落道具快照（可选字段，缺省视为本关不掉落）。 */
+  drops?: DropSnapshot;
+  /** 惩罚「间歇隐身」：挡板此刻是否处于隐身段（渲染层据此不画挡板）。 */
+  paddleHidden?: boolean;
+  /**
+   * 标题页「吸引模式」：为 true 时渲染层不 blit 砖层（省一次全屏填充），
+   * 只保留背景、挡板与待发球，把舞台让给标题 UI。
+   */
+  attractMode?: boolean;
 }
 
 export interface RenderContextData {

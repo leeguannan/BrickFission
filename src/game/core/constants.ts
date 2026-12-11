@@ -31,6 +31,14 @@ export const ARENA_HEIGHT = 660;
 export const PADDLE_Y = 1090;
 /** 死亡底线 Y（球心 `y - radius > DEATH_LINE_Y` 判定出界）。 */
 export const DEATH_LINE_Y = 1190;
+/**
+ * 能量护网所在 Y（裂变试炼 · Step 4）。
+ *
+ * 位置刻意落在挡板线 `PADDLE_Y = 1090` 与死亡线 `DEATH_LINE_Y = 1190` 之间：
+ * 球越过护网时仍有一次被弹回的机会，但护网本身**不会**把球救回到砖阵里，
+ * 只是把「掉球」变成「继续打」。
+ */
+export const SAFETY_NET_Y = 1150;
 
 /** 左边界墙。 */
 export const WALL_LEFT = 16;
@@ -405,3 +413,81 @@ export function brickColorAt(colorIndex: number): string {
   }
   return palette[Math.floor(colorIndex)]!;
 }
+
+/* ------------------------------------------------------------------ */
+/* §9 局内掉落道具（奖励 / 惩罚）                                       */
+/* ------------------------------------------------------------------ */
+
+/** 掉落胶囊的半边长（逻辑 px，渲染与接取判定共用）。 */
+export const DROP_HALF_SIZE = 22;
+/** 掉落胶囊的初速度（px/s，向下）。 */
+export const DROP_FALL_SPEED = 230;
+/** 掉落胶囊的下落加速度（px/s²）。 */
+export const DROP_FALL_ACCEL = 140;
+/** 掉落胶囊的终速上限（px/s）。 */
+export const DROP_FALL_MAX_SPEED = 420;
+/** 同屏最多同时存在的掉落胶囊数（定长对象池）。 */
+export const MAX_ACTIVE_DROPS = 16;
+
+/** 默认掉落概率（每击碎一块砖）。 */
+export const DROP_DEFAULT_CHANCE = 0.06;
+/** 默认两次掉落的最小间隔（秒）。 */
+export const DROP_DEFAULT_COOLDOWN_SEC = 0.9;
+/** 默认惩罚占比（0~1）。 */
+export const DROP_DEFAULT_PENALTY_RATIO = 0.2;
+/**
+ * 默认「久未掉落」保底间隔（秒）。
+ *
+ * 砖少的关卡（如第 1 章只有几十块砖）按概率几乎掉不出东西，
+ * 因此距上次掉落超过该时长后，下一次击碎砖块**必掉**一个胶囊。
+ */
+export const DROP_DEFAULT_MAX_IDLE_SEC = 12;
+
+/** 「护板加宽」每层增加的宽度（px）。 */
+export const DROP_PADDLE_WIDE_PER_STACK = 40;
+/** 「护板变短」每层减少的宽度（px）。 */
+export const DROP_PADDLE_SHORT_PER_STACK = 34;
+/** 掉落道具可造成的挡板宽度下限 / 上限（px）。 */
+export const DROP_PADDLE_WIDTH_MIN = 56;
+export const DROP_PADDLE_WIDTH_MAX = 260;
+
+/** 「减速」每层的球速系数（0.78^层）。 */
+export const DROP_BALL_SLOW_PER_STACK = 0.78;
+/** 「加速」每层的球速系数（1.28^层）。 */
+export const DROP_BALL_FAST_PER_STACK = 1.28;
+/** 掉落道具叠加后的球速倍率下限 / 上限。 */
+export const DROP_BALL_SPEED_MIN = 0.45;
+export const DROP_BALL_SPEED_MAX = 1.8;
+
+/** 「巨型球」每层增加的半径系数。 */
+export const DROP_BALL_BIG_PER_STACK = 0.35;
+/** 「微型球」每层减少的半径系数。 */
+export const DROP_BALL_SMALL_PER_STACK = 0.18;
+/** 掉落道具叠加后的球半径倍率下限 / 上限。 */
+export const DROP_BALL_RADIUS_MIN = 0.55;
+export const DROP_BALL_RADIUS_MAX = 1.9;
+
+/** 「磁力护板」的吸附范围（px，挡板上沿以上）。 */
+export const DROP_MAGNET_RANGE = 190;
+/** 「磁力护板」每层的水平牵引加速度（px/s²）。 */
+export const DROP_MAGNET_ACCEL_PER_STACK = 2600;
+
+/** 「打滑」每层的挡板跟随速度系数。 */
+export const DROP_SLIPPERY_PER_STACK = 0.55;
+/** 打滑叠加后的跟随速度下限系数。 */
+export const DROP_SLIPPERY_MIN = 0.25;
+
+/** 「间歇隐身」的闪烁周期（秒）。 */
+export const DROP_BLINK_PERIOD_SEC = 1.6;
+/** 「间歇隐身」第 1 层的隐身占比（每多一层 +10%）。 */
+export const DROP_BLINK_DUTY_BASE = 0.35;
+export const DROP_BLINK_DUTY_PER_STACK = 0.1;
+
+/** 「爆裂球」爆炸波及半径（格）。 */
+export const DROP_FIREBALL_RADIUS = 1;
+/** 「爆裂球」每层造成的伤害。 */
+export const DROP_FIREBALL_DAMAGE_PER_STACK = 1;
+/** 「砖块再生」的再生间隔（秒）。 */
+export const DROP_REGEN_SEC = 1.2;
+/** 「能量护网」掉落物最多叠加的充能次数。 */
+export const DROP_SAFETY_NET_MAX_CHARGES = 3;

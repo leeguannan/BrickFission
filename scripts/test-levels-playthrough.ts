@@ -42,11 +42,11 @@
 import { GameEngine } from '../src/game/core/GameEngine.js';
 import {
   BALL_RADIUS,
-  PADDLE_FOLLOW_SPEED,
   PADDLE_MAX_DEFLECT_DEG,
 } from '../src/game/core/constants.js';
 import {
   choosePaddleTarget,
+  effectivePaddleFollowSpeed,
   findSlantedTarget,
   collectReachableBricks,
   collectReachableTargets,
@@ -59,6 +59,8 @@ import {
   findOnsightTarget,
   findReachableTarget,
   findReflectTarget,
+  isReverseControlActive,
+  mirrorPaddleX,
   predictContactX,
 } from '../src/game/ai/BotBrain.js';
 import type { TargetBrick } from '../src/game/ai/BotBrain.js';
@@ -400,6 +402,21 @@ interface LevelReport {
   brickHits: number;
   edgeKicks: number;
   hasNaN: boolean;
+  /** 局内掉落统计（未开启掉落时全为 0）。 */
+  drops: {
+    /** 掉落的奖励胶囊数。 */
+    spawnedReward: number;
+    /** 掉落的惩罚胶囊数。 */
+    spawnedPenalty: number;
+    /** 接住的奖励胶囊数。 */
+    caughtReward: number;
+    /** 接住的惩罚胶囊数（越少说明「躲惩罚」越有效）。 */
+    caughtPenalty: number;
+    /** 没接住而漏掉的奖励胶囊数。 */
+    missedReward: number;
+    /** 没接住而漏掉的惩罚胶囊数（漏掉惩罚 = 躲成功）。 */
+    missedPenalty: number;
+  };
 }
 
 /** 随机挑一块剩余的可破坏砖（停滞兜底用）。 */
@@ -455,8 +472,31 @@ function playLevel(index: number): LevelReport {
   sweepTarget = null;
   sweepCursor = -1;
   sweepForceNext = false;
-  const halfWidth = engine.paddle.width * 0.5;
+  /**
+   * 挡板半宽：**每帧重算**。
+   *
+   * 掉落道具「护板加宽 / 护板变短」会实时改挡板宽度，沿用开局算好的半宽
+   * 会让接球判断整体偏移（该接的球接不住、不该接的球却去接）。
+   */
+  const currentHalfWidth = (): number => engine.paddle.width * 0.5;
   const paddleTop = engine.paddle.y - engine.paddle.height * 0.5;
+
+  /**
+   * 有效跟随速度（px/s）：惩罚「打滑」会按层数打折。
+   *
+   * 决策里若仍按标称速度算「来不来得及」，就会把「赶不到」误判成「赶得到」。
+   */
+  const currentFollowSpeed = (): number => effectivePaddleFollowSpeed(engine.dropSnapshot);
+
+  /**
+   * 下发挡板目标（自动补偿惩罚「反向控制」的镜像）。
+   *
+   * 内核的 `setPaddleTargetX` 在反向控制生效时会把目标 X 镜像掉，
+   * 机器人必须**预先镜像**一次，挡板才会真的停到想去的位置。
+   */
+  const commandPaddleX = (x: number): void => {
+    engine.setPaddleTargetX(isReverseControlActive(engine.dropSnapshot) ? mirrorPaddleX(x) : x);
+  };
 
   // 射线的起点必须是「球真正离开挡板的位置」，而不是挡板中心：
   // 球心离开挡板时 x = contactX（预测落点），y = paddleTop - BALL_RADIUS。
@@ -618,6 +658,14 @@ function playLevel(index: number): LevelReport {
   let hasNaN = false;
   let reviveCount = 0;
 
+  // 局内掉落统计（用于验证「主动接奖励 / 主动躲惩罚」是否真的生效）。
+  let dropSpawnedReward = 0;
+  let dropSpawnedPenalty = 0;
+  let dropCaughtReward = 0;
+  let dropCaughtPenalty = 0;
+  let dropMissedReward = 0;
+  let dropMissedPenalty = 0;
+
   let endgameCursor = 0;
   let lastEndgameRefillFrame = 0;
   let endgameStrategyStartFrame = 0;
@@ -725,10 +773,10 @@ function playLevel(index: number): LevelReport {
       // 决定。之前这里写成「随剩余时间收缩的偏移」，球快落到挡板时偏移被拉到 0，
       // 球永远垂直弹回 —— 这正是窄通道里死循环的直接原因。
       // 现在用固定偏移：挡板始终跟着接触点走并保持距离，球每趟都斜着出去。
-      const wantedOffset = (EDGE_KICK_DEG / PADDLE_MAX_DEFLECT_DEG) * halfWidth;
+      const wantedOffset = (EDGE_KICK_DEG / PADDLE_MAX_DEFLECT_DEG) * currentHalfWidth();
       // 偏移量必须**恒定**：一旦按剩余时间收缩，球临近挡板时目标会被拉回正中间，
       // 挡板在最后一刻回到正中 → 球垂直弹回，死循环依旧。
-      engine.setPaddleTargetX(imminent.contactX - edgeKickSign * wantedOffset);
+      commandPaddleX(imminent.contactX - edgeKickSign * wantedOffset);
       engine.setAimAngle(edgeKickSign * EDGE_KICK_DEG);
       edgeKickCount++;
     } else if (imminent && imminent.t <= AIM_LOCK_SEC) {
@@ -746,37 +794,40 @@ function playLevel(index: number): LevelReport {
           Math.PI;
         const clamped = Math.max(-PADDLE_MAX_DEFLECT_DEG, Math.min(PADDLE_MAX_DEFLECT_DEG, deg));
         const offset = clamped / PADDLE_MAX_DEFLECT_DEG;
-        engine.setPaddleTargetX(imminent.contactX - offset * halfWidth);
+        commandPaddleX(imminent.contactX - offset * currentHalfWidth());
         engine.setAimAngle(clamped);
       } else {
-        engine.setPaddleTargetX(
+        commandPaddleX(
           choosePaddleTarget({
             balls: engine.physics.balls,
             paddleX: engine.paddle.x,
             paddleTop,
-            halfWidth,
-            followSpeed: PADDLE_FOLLOW_SPEED,
+            halfWidth: currentHalfWidth(),
+            followSpeed: currentFollowSpeed(),
             target,
             targetsByBall,
             maxDeflectDeg: PADDLE_MAX_DEFLECT_DEG,
             aimWeight: effectiveAimWeight,
+            drops: engine.dropSnapshot,
           }),
         );
       }
     } else {
-      engine.setPaddleTargetX(
+      commandPaddleX(
         choosePaddleTarget({
           balls: engine.physics.balls,
           paddleX: engine.paddle.x,
           paddleTop,
-          halfWidth,
-          followSpeed: PADDLE_FOLLOW_SPEED,
+          halfWidth: currentHalfWidth(),
+          followSpeed: currentFollowSpeed(),
           target,
           targetsByBall,
           maxDeflectDeg: PADDLE_MAX_DEFLECT_DEG,
           aimWeight: inEndgame ? ENDGAME_AIM_WEIGHT : effectiveAimWeight,
           // 残局只兜住最紧急的一颗球，多余的放过让球群收缩回单球精度
           maxCatches: inEndgame ? ENDGAME_MAX_CATCHES : undefined,
+          // 局内掉落：奖励主动去接、惩罚主动躲开
+          drops: engine.dropSnapshot,
         }),
       );
     }
@@ -875,6 +926,15 @@ function playLevel(index: number): LevelReport {
           framesSinceHit = 0;
           exploreFrames = 0;
         }
+      } else if (event.type === 'DROP_SPAWNED') {
+        if (event.kind === 'PENALTY') dropSpawnedPenalty++;
+        else dropSpawnedReward++;
+      } else if (event.type === 'DROP_CAUGHT') {
+        if (event.kind === 'PENALTY') dropCaughtPenalty++;
+        else dropCaughtReward++;
+      } else if (event.type === 'DROP_MISSED') {
+        if (event.kind === 'PENALTY') dropMissedPenalty++;
+        else dropMissedReward++;
       }
     }
     // 破砖速率窗口：每 60 帧（1 秒）记一格，保留最近 15 格 → 最近 15s 的块/秒
@@ -952,6 +1012,14 @@ function playLevel(index: number): LevelReport {
     brickHits,
     edgeKicks: edgeKickCount,
     hasNaN,
+    drops: {
+      spawnedReward: dropSpawnedReward,
+      spawnedPenalty: dropSpawnedPenalty,
+      caughtReward: dropCaughtReward,
+      caughtPenalty: dropCaughtPenalty,
+      missedReward: dropMissedReward,
+      missedPenalty: dropMissedPenalty,
+    },
   };
 }
 
@@ -973,6 +1041,7 @@ function main(): void {
         ` (${(ratio * 100).toFixed(1)}%)` +
         ` 峰值球数 ${String(report.peakBalls).padStart(3)}` +
         ` 技能 ${report.multiUsed}/${report.tripleUsed}` +
+        ` 掉落 ${report.drops.caughtReward}奖/${report.drops.caughtPenalty}罚/${report.drops.missedReward + report.drops.missedPenalty}漏` +
         (DEBUG ? ` 命中 ${report.brickHits}` : '') +
         (DEBUG ? ` 扰动 ${report.edgeKicks}` : '') +
         '\n',
@@ -985,9 +1054,23 @@ function main(): void {
     (min, r) => Math.min(min, r.total > 0 ? r.destroyed / r.total : 1),
     1,
   );
+  // 掉落统计：验证机器人「主动接奖励、主动躲惩罚」。
+  const spawnedReward = reports.reduce((sum, r) => sum + r.drops.spawnedReward, 0);
+  const spawnedPenalty = reports.reduce((sum, r) => sum + r.drops.spawnedPenalty, 0);
+  const caughtReward = reports.reduce((sum, r) => sum + r.drops.caughtReward, 0);
+  const caughtPenalty = reports.reduce((sum, r) => sum + r.drops.caughtPenalty, 0);
+  const missedReward = reports.reduce((sum, r) => sum + r.drops.missedReward, 0);
+  const missedPenalty = reports.reduce((sum, r) => sum + r.drops.missedPenalty, 0);
+  const rewardCatch =
+    spawnedReward > 0 ? ((caughtReward / spawnedReward) * 100).toFixed(1) : '-';
+  const penaltyCatch =
+    spawnedPenalty > 0 ? ((caughtPenalty / spawnedPenalty) * 100).toFixed(1) : '-';
   process.stdout.write(
     `\n汇总：${won}/${reports.length} 关在 ${MAX_LEVEL_SECONDS}s 虚拟时长内通关，` +
-      `最慢 ${slowest}s，最低破砖率 ${(worstRatio * 100).toFixed(1)}%\n`,
+      `最慢 ${slowest}s，最低破砖率 ${(worstRatio * 100).toFixed(1)}%，` +
+      `掉落 接住奖励 ${caughtReward}/${spawnedReward} (${rewardCatch}%)，` +
+      `接住惩罚 ${caughtPenalty}/${spawnedPenalty} (${penaltyCatch}%)，` +
+      `漏掉奖励 ${missedReward} / 漏掉惩罚 ${missedPenalty}\n`,
   );
 
   const failures: string[] = [];

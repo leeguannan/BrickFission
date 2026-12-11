@@ -112,7 +112,164 @@ export type GameEvent =
   | { type: 'ROGUE_BUFF_TAKEN'; buff: RogueBuffId; stacks: number }
   | { type: 'BOSS_HIT'; hp: number; maxHp: number; shieldHp: number; phase: number }
   | { type: 'BOSS_PHASE_CHANGED'; phase: number }
-  | { type: 'BOSS_DEFEATED' };
+  | { type: 'BOSS_DEFEATED' }
+  // --- 追加扩展（裂变试炼：激光挡板 / 能量护网 / 再生护盾）---
+  | {
+      type: 'LASER_FIRED';
+      /** 挡板中心 X。 */
+      x: number;
+      /** 光束起点 Y（挡板上沿）。 */
+      y: number;
+      /** 左光束 X 与终点 Y（命中砖块底边；未命中时为顶部墙体）。 */
+      leftX: number;
+      leftTopY: number;
+      /** 右光束 X 与终点 Y。 */
+      rightX: number;
+      rightTopY: number;
+      /** 本次两束激光实际造成伤害的砖块数。 */
+      hitCount: number;
+    }
+  | { type: 'NET_SAVED'; x: number; y: number; charges: number }
+  | {
+      type: 'BRICK_REGEN';
+      col: number;
+      row: number;
+      x: number;
+      y: number;
+      hp: number;
+      maxHp: number;
+    }
+  // --- 追加扩展（局内掉落道具：奖励 / 惩罚）---
+  | { type: 'DROP_SPAWNED'; drop: DropId; kind: DropKind; x: number; y: number }
+  | {
+      type: 'DROP_CAUGHT';
+      drop: DropId;
+      kind: DropKind;
+      x: number;
+      y: number;
+      /** 接住后的层数（瞬发道具恒为 1）。 */
+      stacks: number;
+      /** 本次刷新的持续时长（秒；瞬发道具为 0）。 */
+      durationSec: number;
+    }
+  | { type: 'DROP_MISSED'; drop: DropId; kind: DropKind; x: number; y: number }
+  | { type: 'DROP_EXPIRED'; drop: DropId; kind: DropKind };
+
+/* ------------------------------------------------------------------ */
+/* 局内掉落道具（奖励 / 惩罚）                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 掉落道具 ID。
+ *
+ * 全部道具都由「击碎砖块 → 概率掉落 → 护板接住」获得，
+ * 不再有任何金币购买或广告补给的入口。
+ */
+export type DropId =
+  // —— 奖励 ——
+  | 'PADDLE_WIDE'      // 护板加宽
+  | 'DAMAGE_X2'        // 伤害 ×2
+  | 'DAMAGE_X3'        // 伤害 ×3
+  | 'DAMAGE_X5'        // 伤害 ×5
+  | 'BALL_SLOW'        // 减速
+  | 'LASER'            // 激光挡板
+  | 'MAGNET'           // 磁力护板
+  | 'PIERCE'           // 穿透力场
+  | 'FIREBALL'         // 爆裂球
+  | 'BIG_BALL'         // 巨型球
+  | 'MULTI_LAUNCH'     // 连发（瞬发）
+  | 'TRIPLE_SPLIT'     // 分裂（瞬发）
+  | 'SAFETY_NET'       // 能量护网充能（瞬发）
+  | 'FEVER'            // 立即暴走（瞬发）
+  // —— 惩罚 ——
+  | 'PADDLE_SHORT'     // 护板变短
+  | 'BALL_FAST'        // 加速
+  | 'PADDLE_BLINK'     // 间歇隐身
+  | 'REVERSE_CONTROL'  // 反向控制
+  | 'BRICK_REGEN'      // 砖块再生
+  | 'PADDLE_SLIPPERY'  // 打滑
+  | 'SMALL_BALL';      // 微型球
+
+/** 掉落物类别。 */
+export type DropKind = 'REWARD' | 'PENALTY';
+
+/** 掉落物静态定义（展示文案 + 持续时间 + 叠加上限 + 抽取权重）。 */
+export interface DropDefinition {
+  id: DropId;
+  kind: DropKind;
+  /** 展示名（中文）。 */
+  name: string;
+  /** 一句话效果描述（中文）。 */
+  description: string;
+  /** 持续时长（秒）；0 表示瞬发（接住立即结算，不占效果槽）。 */
+  durationSec: number;
+  /** 同类道具的叠加上限（接住同类：刷新时长并 +1 层）。 */
+  maxStacks: number;
+  /** 池内抽取权重（相对值）。 */
+  weight: number;
+}
+
+/** 一个下落的胶囊（定长对象池成员）。 */
+export interface DropCapsule {
+  id: number;
+  active: boolean;
+  x: number;
+  y: number;
+  vy: number;
+  drop: DropId;
+  kind: DropKind;
+  /** 已下落时长（秒，渲染层做呼吸 / 旋转动画用）。 */
+  age: number;
+}
+
+/** 一个正在生效的持续效果。 */
+export interface DropEffectState {
+  id: DropId;
+  kind: DropKind;
+  /** 当前层数（1 ~ maxStacks）。 */
+  stacks: number;
+  /** 剩余时长（秒）。 */
+  remainingSec: number;
+  /** 本层刷新时的总时长（秒，HUD 画进度条用）。 */
+  durationSec: number;
+}
+
+/**
+ * 掉落系统快照（只读）。
+ *
+ * 微信 Canvas HUD、Web HUD 与渲染层共用同一份数据；`version` 在任何
+ * 胶囊 / 效果变化时自增，消费方可据此判断是否需要重建图标缓存。
+ */
+export interface DropSnapshot {
+  /** 本关是否开启掉落系统。 */
+  enabled: boolean;
+  /** 胶囊池（定长；只有前 `activeCapsuleCount` 个是活跃的）。 */
+  capsules: readonly DropCapsule[];
+  /** 活跃胶囊数量。 */
+  activeCapsuleCount: number;
+  /** 效果槽（定长，长度 = 道具目录长度；按目录顺序存放，未生效的层数为 0）。 */
+  effects: readonly DropEffectState[];
+  /** 正在生效的效果数量。 */
+  activeEffectCount: number;
+  /** 状态版本号（任何变化都自增）。 */
+  version: number;
+}
+
+/** 关卡掉落配置（`mechanics.drops`）。 */
+export interface DropRuntimeConfig {
+  /** 每击碎一块砖的掉落概率（0~1）。 */
+  chance: number;
+  /** 掉落中惩罚的占比（0~1）。 */
+  penaltyRatio: number;
+  /** 两次掉落的最小间隔（秒，缺省 `DROP_DEFAULT_COOLDOWN_SEC`）。 */
+  cooldownSec?: number;
+  /**
+   * 「久未掉落」保底间隔（秒，缺省 `DROP_DEFAULT_MAX_IDLE_SEC`）。
+   *
+   * 距上次掉落超过该时长后，下一次击碎砖块必掉一个胶囊（砖少的关卡也能看到掉落）。
+   */
+  maxIdleSec?: number;
+}
 
 /** 事件类型名联合，便于消费方做 switch 穷尽检查。 */
 export type GameEventType = GameEvent['type'];
@@ -209,6 +366,40 @@ export interface BossSnapshot {
   active: boolean;
 }
 
+/**
+ * 激光挡板状态快照（裂变试炼，只读）。
+ *
+ * `mechanics.laserEvery` 开启后，每累计接球 `every` 次发射一次双束垂直激光。
+ */
+export interface LaserSnapshot {
+  /** 本关是否开启激光挡板。 */
+  enabled: boolean;
+  /** 当前已累计的接球次数（0 ~ every-1）。 */
+  charge: number;
+  /** 发射所需的接球次数。 */
+  every: number;
+  /** 单束伤害。 */
+  damage: number;
+  /** 本关已发射次数。 */
+  shots: number;
+}
+
+/**
+ * 能量护网状态快照（裂变试炼，只读）。
+ *
+ * `mechanics.safetyNet` 开启后，球越过护网线时会被弹回并消耗 1 次充能。
+ */
+export interface SafetyNetSnapshot {
+  /** 本关是否开启能量护网。 */
+  enabled: boolean;
+  /** 剩余充能次数。 */
+  charges: number;
+  /** 初始充能次数。 */
+  maxCharges: number;
+  /** 护网所在的逻辑 Y（渲染层据此绘制能量网）。 */
+  y: number;
+}
+
 /* ------------------------------------------------------------------ */
 /* 几何与瞄准                                                          */
 /* ------------------------------------------------------------------ */
@@ -277,6 +468,16 @@ export interface LevelMechanicsRuntime {
   rotationSize?: number;
   /** 默认球速（关卡级覆写）。 */
   defaultBallSpeed?: number;
+  /** 激光挡板：每累计接球 N 次发射一次双束激光（0 / 缺省 = 关闭）。 */
+  laserEvery?: number;
+  /** 激光挡板：单束伤害（缺省 1）。 */
+  laserDamage?: number;
+  /** 能量护网：本关可挽救掉球的次数（0 / 缺省 = 关闭）。 */
+  safetyNet?: number;
+  /** 再生护盾：受伤砖块在 N 秒内未被再次击中则恢复 1 点血（0 / 缺省 = 关闭）。 */
+  regenSec?: number;
+  /** 局内掉落道具配置（缺省 = 本关不掉落任何道具）。 */
+  drops?: DropRuntimeConfig;
 }
 
 /** Milestone 1 内核直接消费的关卡描述（不依赖 Milestone 3 的 `LevelSchema.ts`）。 */

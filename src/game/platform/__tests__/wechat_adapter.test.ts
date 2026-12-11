@@ -40,25 +40,40 @@ function createFakeApi(
     memoryWarning?: boolean;
     /** 宿主提供更新管理器。 */
     updateManager?: boolean;
+    /** 宿主提供 `openPrivacyContract`（基础库 2.32.3+）。 */
+    privacyContract?: boolean;
+    /** 宿主提供 `openPrivacyContract` 但调用失败（回调 fail）。 */
+    privacyContractFail?: boolean;
+    /** 宿主提供 `openCustomerServiceConversation`。 */
+    customerService?: boolean;
+    /** 宿主提供 `openCustomerServiceConversation` 但调用失败。 */
+    customerServiceFail?: boolean;
+    /** 宿主提供 `canvasToTempFilePath`（分享图导出）。 */
+    canvasExport?: boolean;
+    /** 宿主提供 `canvasToTempFilePath` 但导出失败。 */
+    canvasExportFail?: boolean;
   } = {},
 ): {
   api: WechatApi;
   storage: Map<string, unknown>;
   adState: FakeAdState;
-  shared: Array<{ title: string; query?: string }>;
+  shared: Array<{ title: string; query?: string; imageUrl?: string }>;
   lifecycle: Array<() => void>;
   showCallbacks: Array<(res: { scene?: number; query?: WechatLaunchQuery }) => void>;
   memoryWarningCallbacks: Array<(res?: { level?: number }) => void>;
   updateReadyCallbacks: Array<() => void>;
+  /** 分享图导出的最后一次调用参数（宿主提供该 API 时才有值）。 */
+  canvasExportCalls: Array<{ destWidth?: number; destHeight?: number }>;
   gcCount: () => number;
   applyUpdateCount: () => number;
 } {
   const storage = new Map<string, unknown>();
-  const shared: Array<{ title: string; query?: string }> = [];
+  const shared: Array<{ title: string; query?: string; imageUrl?: string }> = [];
   const lifecycle: Array<() => void> = [];
   const showCallbacks: Array<(res: { scene?: number; query?: WechatLaunchQuery }) => void> = [];
   const memoryWarningCallbacks: Array<(res?: { level?: number }) => void> = [];
   const updateReadyCallbacks: Array<() => void> = [];
+  const canvasExportCalls: Array<{ destWidth?: number; destHeight?: number }> = [];
   let gcCount = 0;
   let applyUpdateCount = 0;
   const adState: FakeAdState = {
@@ -120,7 +135,7 @@ function createFakeApi(
     },
     vibrateShort: () => undefined,
     shareAppMessage: (opts) => {
-      shared.push({ title: opts.title, query: opts.query });
+      shared.push({ title: opts.title, query: opts.query, imageUrl: opts.imageUrl });
     },
     onShow: (cb) => {
       showCallbacks.push(cb);
@@ -160,6 +175,29 @@ function createFakeApi(
           },
         })
       : undefined,
+    // —— 以下均为**可选**宿主 API（老基础库 / 模拟器缺失时为 undefined）——
+    openPrivacyContract:
+      options.privacyContract || options.privacyContractFail
+        ? (opts) => {
+            if (options.privacyContractFail) opts.fail?.({ errMsg: 'openPrivacyContract:fail' });
+            else opts.success?.();
+          }
+        : undefined,
+    openCustomerServiceConversation:
+      options.customerService || options.customerServiceFail
+        ? (opts) => {
+            if (options.customerServiceFail) opts.fail?.({ errMsg: 'openCustomerServiceConversation:fail' });
+            else opts.success?.();
+          }
+        : undefined,
+    canvasToTempFilePath:
+      options.canvasExport || options.canvasExportFail
+        ? (opts) => {
+            canvasExportCalls.push({ destWidth: opts.destWidth, destHeight: opts.destHeight });
+            if (options.canvasExportFail) opts.fail?.({ errMsg: 'canvasToTempFilePath:fail' });
+            else opts.success?.({ tempFilePath: 'wxfile://tmp/share.jpg' });
+          }
+        : undefined,
   };
 
   if (options.launchQuery !== undefined) {
@@ -175,6 +213,7 @@ function createFakeApi(
     showCallbacks,
     memoryWarningCallbacks,
     updateReadyCallbacks,
+    canvasExportCalls,
     gcCount: () => gcCount,
     applyUpdateCount: () => applyUpdateCount,
   };
@@ -442,5 +481,147 @@ describe('platform / WechatAdapter 真机平台能力（内存 / 更新 / 窗口
     // 注册顺序：onShow → onHide → onAudioInterruptionBegin → onAudioInterruptionEnd
     lifecycle[3]?.();
     assert.deepEqual(states, ['show']);
+  });
+});
+
+describe('platform / WechatAdapter 隐私政策 / 联系客服（可缺失，必须有回退）', () => {
+  it('宿主不提供 openPrivacyContract 时返回 false（调用方必须回退内置文本）', () => {
+    const { api } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.openPrivacyContract(), false);
+  });
+
+  it('宿主提供 openPrivacyContract 时返回 true 并接管', () => {
+    const { api } = createFakeApi({ privacyContract: true });
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.openPrivacyContract(), true);
+  });
+
+  it('宿主调用 openPrivacyContract 失败时通知调用方回退', () => {
+    const { api } = createFakeApi({ privacyContractFail: true });
+    const adapter = new WechatAdapter({ api });
+    let failed = 0;
+    assert.equal(
+      adapter.openPrivacyContract(() => {
+        failed += 1;
+      }),
+      true,
+    );
+    assert.equal(failed, 1, '宿主 fail 时应通知调用方回退内置文本');
+  });
+
+  it('宿主不提供 openCustomerServiceConversation 时返回 false', () => {
+    const { api } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.openCustomerServiceConversation(), false);
+  });
+
+  it('宿主提供 openCustomerServiceConversation 时返回 true', () => {
+    const { api } = createFakeApi({ customerService: true });
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.openCustomerServiceConversation(), true);
+  });
+
+  it('宿主调用 openCustomerServiceConversation 失败时通知调用方回退', () => {
+    const { api } = createFakeApi({ customerServiceFail: true });
+    const adapter = new WechatAdapter({ api });
+    let failed = 0;
+    assert.equal(
+      adapter.openCustomerServiceConversation(() => {
+        failed += 1;
+      }),
+      true,
+    );
+    assert.equal(failed, 1);
+  });
+
+  it('宿主 API 抛异常时返回 false（不把异常抛给游戏逻辑）', () => {
+    const { api } = createFakeApi();
+    api.openPrivacyContract = () => {
+      throw new Error('boom');
+    };
+    api.openCustomerServiceConversation = () => {
+      throw new Error('boom');
+    };
+    const adapter = new WechatAdapter({ api });
+    assert.equal(adapter.openPrivacyContract(), false);
+    assert.equal(adapter.openCustomerServiceConversation(), false);
+  });
+});
+
+describe('platform / WechatAdapter 分享图导出（可缺失，必须静默回退）', () => {
+  const canvas = { width: 720, height: 1280, getContext: () => ({}) };
+
+  it('宿主不提供 canvasToTempFilePath 时返回 null（静默回退为不带图分享）', async () => {
+    const { api } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    const path = await adapter.exportShareImage({
+      canvas,
+      x: 0,
+      y: 0,
+      width: 720,
+      height: 576,
+      destWidth: 500,
+      destHeight: 400,
+    });
+    assert.equal(path, null);
+  });
+
+  it('导出成功时返回临时文件路径，并按 5:4 传输出尺寸', async () => {
+    const { api, canvasExportCalls } = createFakeApi({ canvasExport: true });
+    const adapter = new WechatAdapter({ api });
+    const path = await adapter.exportShareImage({
+      canvas,
+      x: 0,
+      y: 0,
+      width: 720,
+      height: 576,
+      destWidth: 500,
+      destHeight: 400,
+    });
+    assert.equal(path, 'wxfile://tmp/share.jpg');
+    assert.deepEqual(canvasExportCalls[0], { destWidth: 500, destHeight: 400 });
+  });
+
+  it('导出失败时返回 null（不抛异常、不卡住分享）', async () => {
+    const { api } = createFakeApi({ canvasExportFail: true });
+    const adapter = new WechatAdapter({ api });
+    const path = await adapter.exportShareImage({
+      canvas,
+      x: 0,
+      y: 0,
+      width: 720,
+      height: 576,
+      destWidth: 500,
+      destHeight: 400,
+    });
+    assert.equal(path, null);
+  });
+
+  it('宿主 API 抛异常时返回 null', async () => {
+    const { api } = createFakeApi();
+    api.canvasToTempFilePath = () => {
+      throw new Error('boom');
+    };
+    const adapter = new WechatAdapter({ api });
+    const path = await adapter.exportShareImage({
+      canvas,
+      x: 0,
+      y: 0,
+      width: 720,
+      height: 576,
+      destWidth: 500,
+      destHeight: 400,
+    });
+    assert.equal(path, null);
+  });
+
+  it('分享带图时透传 imageUrl；不带图时不下发该字段', () => {
+    const { api, shared } = createFakeApi();
+    const adapter = new WechatAdapter({ api });
+    adapter.shareAppMessage({ title: '带图', query: 'challenge=ABC', imageUrl: 'wxfile://tmp/a.jpg' });
+    adapter.shareAppMessage({ title: '不带图', query: 'challenge=ABC' });
+    assert.equal(shared[0]?.imageUrl, 'wxfile://tmp/a.jpg');
+    assert.equal(shared[1]?.imageUrl, undefined);
   });
 });

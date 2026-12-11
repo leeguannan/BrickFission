@@ -12,6 +12,8 @@ export interface IAudioEngine {
   unlock(): Promise<void>;
   /** 全局静音开关。 */
   setMuted(muted: boolean): void;
+  /** 背景音乐独立静音（音效不受影响）。 */
+  setMusicMuted(muted: boolean): void;
   /** 暂停/恢复：暂停时主混音低通切至 500Hz。 */
   setPaused(paused: boolean): void;
   /** 前后台切换：切后台立即挂起上下文。 */
@@ -73,6 +75,7 @@ export interface IAudioEngine {
 export class NullAudioEngine implements IAudioEngine {
   async unlock(): Promise<void> {}
   setMuted(_muted: boolean): void {}
+  setMusicMuted(_muted: boolean): void {}
   setPaused(_paused: boolean): void {}
   setBackground(_hidden: boolean): void {}
   setIntensity(_activeBalls: number, _speedMultiplier: 1 | 2 | 3): void {}

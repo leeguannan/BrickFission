@@ -1,16 +1,20 @@
 /**
  * Level Studio 可视化工作台控制器（DOM 层）。
  *
- * 功能（docs/03 §4）：
- *   1. 画笔编辑（普通砖/钢墙/橡皮）+ 左右/四象限镜像；
+ * 功能（docs/03 §4 + 设计器可用性补齐）：
+ *   1. 画笔编辑（普通砖/钢墙/橡皮/特殊砖）+ 左右/四象限镜像；
  *   2. 汉字/PNG 一键导入（正负空间），底层走 levels 生成器；
  *   3. 实时评分（DifficultyScorer）与死区/封门提示；
- *   4. 一键注入引擎试玩、JSON 导出。
+ *   4. 一键注入引擎试玩、JSON 导出；
+ *   5. **本地关卡库**：保存 / 列表 / 载入 / 删除 / 重命名（localStorage 不可用时降级为仅本次会话）；
+ *   6. **JSON 导入**：与导出严格互逆，非法数据给中文原因；
+ *   7. **挑战码**：一键生成 + 复制（Web → 微信端的搬运通道）。
  *
- * 纯逻辑在 studioModel，DOM/canvas 隔离在本文件；全程 createElement，禁用 innerHTML。
+ * 纯逻辑在 studioModel / levelLibrary / levelStorage / studioTransfer / studioValidation，
+ * DOM/canvas 隔离在本文件；全程 createElement，不做 HTML 字符串注入。
  */
 import { DEFAULT_BRICK_COLORS, DEFAULT_COLS, DEFAULT_ROWS } from '../game/core/constants.js';
-import type { LevelRuntimeConfig } from '../game/core/types.js';
+import type { BrickCell, LevelRuntimeConfig } from '../game/core/types.js';
 import {
   DEFAULT_MECHANICS,
   fromBinaryGrid,
@@ -18,10 +22,10 @@ import {
   type SpaceMode,
 } from '../game/levels/LevelGenerators.js';
 import {
-  serializeDefinition,
   toRuntimeConfig,
   decodeRLE,
   type LevelDefinition,
+  type LevelMechanicsConfig,
 } from '../game/levels/LevelSchema.js';
 import { STEP2_DEMO_LEVEL } from '../game/levels/step2DemoLevel.js';
 import { getStep3Level } from '../game/levels/step3Levels.js';
@@ -33,14 +37,43 @@ import {
   createStudioState,
   createStudioStateFromCells,
   paintAt,
+  resizeStudioState,
   toDefinition,
   type MirrorMode,
   type StudioState,
   type StudioTool,
 } from './studioModel.js';
+import {
+  createLevelId,
+  createLevelRecord,
+  suggestLevelName,
+  type StudioLevelRecord,
+} from './levelLibrary.js';
+import { LevelLibraryStore, resolveStorageBackend } from './levelStorage.js';
+import {
+  challengeCodeFromDocument,
+  documentFromState,
+  exportDocumentJson,
+  importDocumentJson,
+  type StudioDocument,
+} from './studioTransfer.js';
+import { validateStudioDocument, type StudioValidationResult } from './studioValidation.js';
 
 /** 每格显示像素（逻辑网格放大绘制）。 */
 const CELL_PX = 12;
+
+/**
+ * 工作台可选的网格尺寸（与内置 40 关的五档格宽一致）。
+ *
+ * 格宽 = `min(ARENA_WIDTH / cols, ARENA_HEIGHT / rows)`：列数越少砖越大。
+ */
+const STUDIO_GRID_TIERS: readonly { cols: number; rows: number; cell: number }[] = [
+  { cols: 28, rows: 24, cell: 24 },
+  { cols: 30, rows: 30, cell: 22 },
+  { cols: 32, rows: 30, cell: 21 },
+  { cols: 33, rows: 33, cell: 20 },
+  { cols: 42, rows: 38, cell: 16 },
+];
 const STUDIO_LEVEL_ID = 'studio-custom';
 const STUDIO_LEVEL_NAME = '工作室自定义关卡';
 
@@ -64,10 +97,41 @@ export class StudioController {
   private textInput: HTMLInputElement | null = null;
   private fileInput: HTMLInputElement | null = null;
   private modeSelect: HTMLSelectElement | null = null;
+  /** 网格尺寸下拉框（切换后砖块大小随之改变）。 */
+  private gridSelect: HTMLSelectElement | null = null;
+  /** 本地关卡库（localStorage 不可用时自动降级为仅本次会话）。 */
+  private readonly library: LevelLibraryStore;
+  /** 当前设计名称（导出 JSON 与保存到关卡库都用它）。 */
+  private documentName: string = STUDIO_LEVEL_NAME;
+  /** 当前设计的机制配置（导入时按 JSON 里的内容覆盖）。 */
+  private documentMechanics: LevelMechanicsConfig = DEFAULT_MECHANICS;
+  /** 关卡库列表容器。 */
+  private libraryList: HTMLElement | null = null;
+  /** 关卡库存储状态提示。 */
+  private libraryStatus: HTMLElement | null = null;
+  /** 关卡名称输入框（保存 / 导出共用的当前名称）。 */
+  private nameInput: HTMLInputElement | null = null;
+  /** JSON 粘贴框。 */
+  private importArea: HTMLTextAreaElement | null = null;
+  /** JSON 文件选择框。 */
+  private importFileInput: HTMLInputElement | null = null;
+  /** 校验反馈区。 */
+  private validationOutput: HTMLElement | null = null;
+  /** 挑战码展示框。 */
+  private challengeField: HTMLInputElement | null = null;
+  /** 挑战码说明。 */
+  private challengeHint: HTMLElement | null = null;
+  /** 最近一次生成的挑战码（复制按钮用）。 */
+  private challengeCode: string | null = null;
+  /** 正在重命名的记录 ID（非空时列表里显示重命名输入框）。 */
+  private renamingId: string | null = null;
+  /** 保存记录时用的序号（保证同毫秒内连存不撞 ID）。 */
+  private saveSeq = 0;
 
   constructor(callbacks: StudioCallbacks) {
     this.callbacks = callbacks;
     this.state = createStudioState(DEFAULT_COLS, DEFAULT_ROWS);
+    this.library = new LevelLibraryStore(resolveStorageBackend());
   }
 
   /** 构建并挂载全屏工作台覆盖层。 */
@@ -173,6 +237,34 @@ export class StudioController {
     }
     controls.appendChild(mirrorRow);
 
+    // 网格尺寸（决定砖块大小：格宽 = min(672/cols, 660/rows)）
+    controls.appendChild(section('网格尺寸（砖块大小）'));
+    const gridWrap = el('label', 'studio-labeled');
+    const gridText = el('span', 'studio-label');
+    gridText.textContent = '网格';
+    const gridSelect = document.createElement('select');
+    gridSelect.className = 'studio-select';
+    STUDIO_GRID_TIERS.forEach((tier, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `${tier.cols}×${tier.rows}（砖宽 ${tier.cell}px）`;
+      gridSelect.appendChild(opt);
+    });
+    gridSelect.addEventListener('change', () => {
+      const tier = STUDIO_GRID_TIERS[Number(gridSelect.value)];
+      if (!tier) return;
+      this.state = resizeStudioState(this.state, tier.cols, tier.rows);
+      this.resizeCanvas();
+      this.redraw();
+      this.updateCounter();
+      this.flashMessage(`网格已切换为 ${tier.cols}×${tier.rows}（砖宽 ${tier.cell}px）`);
+    });
+    gridWrap.appendChild(gridText);
+    gridWrap.appendChild(gridSelect);
+    controls.appendChild(gridWrap);
+    this.gridSelect = gridSelect;
+    this.syncGridSelect();
+
     // 血量与颜色
     const propRow = el('div', 'studio-row');
     propRow.appendChild(labeledSelect('血量', ['1', '2', '3', '4'], (v) => {
@@ -213,6 +305,52 @@ export class StudioController {
     }
     controls.appendChild(this.modeSelect);
 
+    // 本地关卡库：设计成果的沉淀处（localStorage 不可用时降级为仅本次会话）
+    controls.appendChild(section('关卡库（本地保存）'));
+    this.libraryStatus = el('div', 'studio-counter');
+    this.libraryStatus.textContent = this.library.persistent
+      ? '已启用浏览器本地存储：关卡会跨会话保留'
+      : '浏览器本地存储不可用：关卡仅在本次会话内有效';
+    controls.appendChild(this.libraryStatus);
+    this.nameInput = el('input', 'studio-input') as HTMLInputElement;
+    this.nameInput.type = 'text';
+    this.nameInput.placeholder = '关卡名称，如：碎砖挑战';
+    this.nameInput.value = this.documentName;
+    controls.appendChild(this.nameInput);
+    controls.appendChild(this.buildImportRow('保存当前设计到关卡库', () => this.saveToLibrary()));
+    this.libraryList = el('div', 'studio-library');
+    controls.appendChild(this.libraryList);
+    this.renderLibraryList();
+
+    // JSON 导入 / 导出
+    controls.appendChild(section('导入 / 导出 JSON'));
+    this.importArea = el('textarea', 'studio-input studio-textarea') as HTMLTextAreaElement;
+    this.importArea.rows = 3;
+    this.importArea.placeholder = '在此粘贴导出的关卡 JSON';
+    controls.appendChild(this.importArea);
+    this.importFileInput = el('input', 'studio-file') as HTMLInputElement;
+    this.importFileInput.type = 'file';
+    this.importFileInput.accept = 'application/json,.json';
+    controls.appendChild(this.importFileInput);
+    const importRow = el('div', 'studio-row');
+    importRow.appendChild(actionButton('导入 JSON（粘贴内容）', () => this.importJsonFromText()));
+    importRow.appendChild(actionButton('从 JSON 文件导入', () => void this.importJsonFromFile()));
+    controls.appendChild(importRow);
+
+    // 挑战码：Web → 微信端的搬运通道
+    controls.appendChild(section('挑战码（分享到微信端）'));
+    const challengeRow = el('div', 'studio-row');
+    challengeRow.appendChild(actionButton('生成挑战码', () => this.generateChallengeCode()));
+    challengeRow.appendChild(actionButton('复制挑战码', () => void this.copyChallengeCode()));
+    controls.appendChild(challengeRow);
+    this.challengeField = el('input', 'studio-input') as HTMLInputElement;
+    this.challengeField.readOnly = true;
+    this.challengeField.placeholder = '点击「生成挑战码」后在此显示';
+    controls.appendChild(this.challengeField);
+    this.challengeHint = el('div', 'studio-counter');
+    this.challengeHint.textContent = '挑战码只携带砖块布局，不含配色与机制配置';
+    controls.appendChild(this.challengeHint);
+
     // 评分与操作
     controls.appendChild(section('评分与操作'));
     const actionRow = el('div', 'studio-row studio-actions');
@@ -232,6 +370,8 @@ export class StudioController {
     controls.appendChild(this.tileCounter);
     this.scoreOutput = el('div', 'studio-score');
     controls.appendChild(this.scoreOutput);
+    this.validationOutput = el('div', 'studio-score studio-validation');
+    controls.appendChild(this.validationOutput);
 
     this.selectTool('NORMAL', toolRow.querySelector('[data-tool="NORMAL"]') as HTMLButtonElement);
     this.selectMirror('NONE', mirrorRow.querySelector('[data-mirror="NONE"]') as HTMLButtonElement);
@@ -365,10 +505,10 @@ export class StudioController {
 
   private runScore(): void {
     try {
-      const def = toDefinition(this.state, STUDIO_LEVEL_ID, STUDIO_LEVEL_NAME, DEFAULT_MECHANICS);
+      const def = toDefinition(this.state, STUDIO_LEVEL_ID, this.currentName(), this.documentMechanics);
       const result: ScoreResult = scoreLevel(def);
       const b = result.breakdown;
-      this.scoreOutput!.replaceChildren(); // 红线：禁 innerHTML，统一用 DOM API 清空
+      this.scoreOutput!.replaceChildren(); // 红线：不用 HTML 字符串注入，统一用 DOM API 清空
       const lines = [
         `综合难度：${result.totalScore}（${result.tier}）`,
         `可破坏砖：${result.breakableCount}　钢墙遮挡：${(result.steelOcclusionRatio * 100).toFixed(1)}%`,
@@ -388,7 +528,7 @@ export class StudioController {
 
   private play(): void {
     try {
-      const def = toDefinition(this.state, STUDIO_LEVEL_ID, STUDIO_LEVEL_NAME, DEFAULT_MECHANICS);
+      const def = toDefinition(this.state, STUDIO_LEVEL_ID, this.currentName(), this.documentMechanics);
       const config = toRuntimeConfig(def);
       this.close();
       this.callbacks.onPlay(config);
@@ -423,19 +563,333 @@ export class StudioController {
   }
 
   private exportJson(): void {
+    const doc = this.currentDocument();
+    const check = validateStudioDocument(doc);
+    this.showValidation(check);
+    if (!check.ok) {
+      this.flashMessage('导出已阻止：请先修复下方列出的校验错误', true);
+      return;
+    }
+    const result = exportDocumentJson(doc);
+    if (!result.ok) {
+      this.flashMessage(result.error, true);
+      return;
+    }
     try {
-      const def = toDefinition(this.state, STUDIO_LEVEL_ID, STUDIO_LEVEL_NAME, DEFAULT_MECHANICS);
-      const json = serializeDefinition(def);
-      const blob = new Blob([json], { type: 'application/json' });
+      const blob = new Blob([result.value], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `${STUDIO_LEVEL_ID}.json`;
+      anchor.download = `${safeFileName(this.currentName())}.json`;
       anchor.click();
       URL.revokeObjectURL(url);
       this.flashMessage('已导出 JSON 文件');
     } catch (err) {
       this.flashMessage(`导出失败: ${(err as Error).message}`, true);
+    }
+  }
+
+  /* ---------------- 关卡库（保存 / 列表 / 载入 / 删除 / 重命名） ---------------- */
+
+  /** 当前编辑状态 → 关卡文档（名称取输入框，机制沿用当前文档配置）。 */
+  private currentDocument(): StudioDocument {
+    return documentFromState(
+      this.state,
+      STUDIO_LEVEL_ID,
+      this.currentName(),
+      this.documentMechanics,
+    );
+  }
+
+  /** 当前关卡名称：输入框优先，其次沿用文档名。 */
+  private currentName(): string {
+    const typed = (this.nameInput?.value ?? '').trim();
+    return typed || this.documentName || STUDIO_LEVEL_NAME;
+  }
+
+  /** 保存当前设计到关卡库（校验不通过时阻止保存）。 */
+  private saveToLibrary(): void {
+    const doc = this.currentDocument();
+    const check = validateStudioDocument(doc);
+    this.showValidation(check);
+    if (!check.ok) {
+      this.flashMessage('保存已阻止：请先修复下方列出的校验错误', true);
+      return;
+    }
+    const typed = (this.nameInput?.value ?? '').trim();
+    const name = typed || suggestLevelName(this.library.list());
+    if (this.nameInput && !typed) this.nameInput.value = name;
+    this.documentName = name;
+    const savedAt = Date.now();
+    this.saveSeq += 1;
+    const record = createLevelRecord({
+      id: createLevelId(savedAt, this.saveSeq),
+      name,
+      cols: doc.cols,
+      rows: doc.rows,
+      cells: doc.cells,
+      savedAt,
+    });
+    const result = this.library.save(record);
+    this.renderLibraryList();
+    if (!result.persisted) {
+      this.flashMessage(result.error ?? '关卡已加入关卡库（仅本次会话有效）', true);
+      return;
+    }
+    this.flashMessage(`已保存关卡「${name}」到关卡库`);
+  }
+
+  /** 重绘关卡库列表。 */
+  private renderLibraryList(): void {
+    const list = this.libraryList;
+    if (!list) return;
+    list.replaceChildren();
+    const records = this.library.list();
+    if (records.length === 0) {
+      const empty = el('div', 'studio-library-empty');
+      empty.textContent = '关卡库为空：设计好一张图后点「保存当前设计到关卡库」';
+      list.appendChild(empty);
+      return;
+    }
+    for (const record of records) list.appendChild(this.buildLibraryItem(record));
+  }
+
+  /** 关卡库条目（重命名时换成输入框 + 确定/取消）。 */
+  private buildLibraryItem(record: StudioLevelRecord): HTMLElement {
+    const item = el('div', 'studio-library-item');
+    const info = el('div', 'studio-library-info');
+    const actions = el('div', 'studio-row studio-library-actions');
+    if (record.id === this.renamingId) {
+      const input = el('input', 'studio-input studio-rename-input') as HTMLInputElement;
+      input.type = 'text';
+      input.value = record.name;
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') this.commitRename();
+        else if (event.key === 'Escape') this.cancelRename();
+      });
+      info.appendChild(input);
+      actions.appendChild(actionButton('确定', () => this.commitRename()));
+      actions.appendChild(actionButton('取消', () => this.cancelRename()));
+    } else {
+      const name = el('div', 'studio-library-name');
+      name.textContent = record.name;
+      const meta = el('div', 'studio-library-meta');
+      meta.textContent = `${record.cols}×${record.rows}　保存于 ${formatSavedAt(record.savedAt)}`;
+      info.appendChild(name);
+      info.appendChild(meta);
+      actions.appendChild(actionButton('载入', () => this.loadFromLibrary(record.id)));
+      actions.appendChild(actionButton('重命名', () => this.startRename(record.id)));
+      actions.appendChild(actionButton('删除', () => this.deleteFromLibrary(record.id)));
+    }
+    item.appendChild(info);
+    item.appendChild(actions);
+    return item;
+  }
+
+  /** 进入重命名态（列表重绘为输入框）。 */
+  private startRename(id: string): void {
+    this.renamingId = id;
+    this.renderLibraryList();
+    const input = this.libraryList?.querySelector('.studio-rename-input');
+    if (input instanceof HTMLInputElement) input.focus();
+  }
+
+  /** 提交重命名。 */
+  private commitRename(): void {
+    const id = this.renamingId;
+    if (!id) return;
+    const input = this.libraryList?.querySelector('.studio-rename-input');
+    const name = (input instanceof HTMLInputElement ? input.value : '').trim();
+    this.renamingId = null;
+    if (!name) {
+      this.flashMessage('关卡名称不能为空', true);
+      this.renderLibraryList();
+      return;
+    }
+    const result = this.library.rename(id, name);
+    this.renderLibraryList();
+    if (!result.ok) {
+      this.flashMessage(result.error, true);
+      return;
+    }
+    this.flashMessage(result.message ?? `已重命名为「${name}」`);
+  }
+
+  /** 放弃重命名。 */
+  private cancelRename(): void {
+    this.renamingId = null;
+    this.renderLibraryList();
+  }
+
+  /** 删除一条已保存关卡。 */
+  private deleteFromLibrary(id: string): void {
+    const record = this.library.load(id);
+    const result = this.library.remove(id);
+    this.renderLibraryList();
+    if (!result.persisted) {
+      this.flashMessage(result.error ?? '已删除（仅本次会话有效）', true);
+      return;
+    }
+    this.flashMessage(`已删除关卡「${record?.name ?? id}」`);
+  }
+
+  /** 从关卡库载入一条关卡到编辑器。 */
+  private loadFromLibrary(id: string): void {
+    const record = this.library.load(id);
+    if (!record) {
+      this.flashMessage('该关卡已不存在', true);
+      return;
+    }
+    this.applyCellsToEditor(record.cols, record.rows, record.cells, record.name);
+    this.flashMessage(`已载入关卡「${record.name}」`);
+  }
+
+  /** 把一份网格载入编辑器（保留笔刷与镜像设置）。 */
+  private applyCellsToEditor(
+    cols: number,
+    rows: number,
+    cells: readonly BrickCell[],
+    name?: string,
+  ): void {
+    const next = createStudioStateFromCells(cols, rows, cells);
+    next.mirror = this.state.mirror;
+    next.selectedHp = this.state.selectedHp;
+    next.selectedColorIndex = this.state.selectedColorIndex;
+    this.state = next;
+    if (name !== undefined) {
+      this.documentName = name;
+      if (this.nameInput) this.nameInput.value = name;
+    }
+    this.syncGridSelect();
+    this.resizeCanvas();
+    this.redraw();
+    this.updateCounter();
+  }
+
+  /** 让网格下拉框反映当前网格尺寸（载入关卡 / 导入 JSON 后调用）。 */
+  private syncGridSelect(): void {
+    if (!this.gridSelect) return;
+    const index = STUDIO_GRID_TIERS.findIndex(
+      (tier) => tier.cols === this.state.cols && tier.rows === this.state.rows,
+    );
+    this.gridSelect.value = String(index >= 0 ? index : STUDIO_GRID_TIERS.length - 1);
+  }
+
+  /* ---------------- JSON 导入 ---------------- */
+
+  /** 从粘贴框导入关卡 JSON。 */
+  private importJsonFromText(): void {
+    const text = this.importArea?.value ?? '';
+    if (!text.trim()) {
+      this.flashMessage('请先粘贴要导入的关卡 JSON', true);
+      return;
+    }
+    this.applyImportedJson(text);
+  }
+
+  /** 从本地文件导入关卡 JSON。 */
+  private async importJsonFromFile(): Promise<void> {
+    const file = this.importFileInput?.files?.[0];
+    if (!file) {
+      this.flashMessage('请先选择 JSON 文件', true);
+      return;
+    }
+    let text = '';
+    try {
+      text = await file.text();
+    } catch (err) {
+      this.flashMessage(`读取文件失败：${(err as Error).message}`, true);
+      return;
+    }
+    this.applyImportedJson(text);
+  }
+
+  /** 导入关卡 JSON（非法数据给中文原因，不静默失败）。 */
+  private applyImportedJson(text: string): void {
+    const result = importDocumentJson(text);
+    if (!result.ok) {
+      this.flashMessage(result.error, true);
+      return;
+    }
+    const doc = result.value;
+    this.documentMechanics = doc.mechanics ?? DEFAULT_MECHANICS;
+    this.applyCellsToEditor(doc.cols, doc.rows, doc.cells, doc.name);
+    this.flashMessage(`已导入关卡「${doc.name}」（${doc.cols}×${doc.rows}）`);
+  }
+
+  /* ---------------- 挑战码 ---------------- */
+
+  /** 生成挑战码（设计成果搬到微信端的唯一通道）。 */
+  private generateChallengeCode(): void {
+    const doc = this.currentDocument();
+    const check = validateStudioDocument(doc);
+    this.showValidation(check);
+    if (!check.ok) {
+      this.flashMessage('生成挑战码已阻止：请先修复下方列出的校验错误', true);
+      return;
+    }
+    const result = challengeCodeFromDocument(doc);
+    if (!result.ok) {
+      this.flashMessage(result.error, true);
+      return;
+    }
+    this.challengeCode = result.value;
+    if (this.challengeField) this.challengeField.value = result.value;
+    if (this.challengeHint) {
+      this.challengeHint.textContent =
+        `长度 ${result.value.length} 字符　可用 ?challenge=${result.value} 分享（只携带布局，不含配色与机制）`;
+    }
+    this.flashMessage('挑战码已生成，点「复制挑战码」带走');
+  }
+
+  /** 复制挑战码到剪贴板（不可用时回退为选中文本）。 */
+  private async copyChallengeCode(): Promise<void> {
+    const code = this.challengeCode ?? this.challengeField?.value ?? '';
+    if (!code.trim()) {
+      this.flashMessage('请先生成挑战码', true);
+      return;
+    }
+    const scope = globalThis as { navigator?: Navigator };
+    const clipboard = scope.navigator?.clipboard;
+    if (clipboard && typeof clipboard.writeText === 'function') {
+      try {
+        await clipboard.writeText(code);
+        this.flashMessage('挑战码已复制到剪贴板');
+        return;
+      } catch {
+        // 非安全上下文 / 权限被拒：走下面的选中回退。
+      }
+    }
+    this.challengeField?.select();
+    this.flashMessage('剪贴板不可用：已选中挑战码，请按 Ctrl+C / ⌘C 手动复制');
+  }
+
+  /* ---------------- 校验反馈 ---------------- */
+
+  /** 展示校验结果（错误列在最前，警告在后）。 */
+  private showValidation(result: StudioValidationResult, blockedMessage?: string): void {
+    const box = this.validationOutput;
+    if (!box) return;
+    box.replaceChildren();
+    const lines: Array<{ text: string; className: string }> = [];
+    if (blockedMessage) lines.push({ text: blockedMessage, className: 'studio-warn' });
+    for (const error of result.errors) {
+      lines.push({ text: `错误：${error}`, className: 'studio-warn' });
+    }
+    for (const warning of result.warnings) {
+      lines.push({ text: `提示：${warning}`, className: 'studio-warn' });
+    }
+    if (result.difficulty) {
+      lines.push({
+        text: `难度评分：${result.difficulty.totalScore}（${result.difficulty.tier}）　可破坏砖 ${result.difficulty.breakableCount}`,
+        className: 'studio-info',
+      });
+    }
+    if (lines.length === 0) lines.push({ text: '校验通过', className: 'studio-info' });
+    for (const line of lines) {
+      const div = el('div', line.className);
+      div.textContent = line.text;
+      box.appendChild(div);
     }
   }
 
@@ -501,6 +955,17 @@ export class StudioController {
     if (!this.tileCounter) return;
     const { breakable, steel } = countTiles(this.state);
     this.tileCounter.textContent = `当前：可破坏砖 ${breakable}　钢墙 ${steel}　网格 ${this.state.cols}×${this.state.rows}`;
+    // 设计变了，之前生成的挑战码就不再对应当前图，必须作废（否则会复制到过期的码）。
+    this.invalidateChallengeCode();
+  }
+
+  /** 作废已生成的挑战码（设计变化后调用）。 */
+  private invalidateChallengeCode(): void {
+    this.challengeCode = null;
+    if (this.challengeField) this.challengeField.value = '';
+    if (this.challengeHint) {
+      this.challengeHint.textContent = '挑战码只携带砖块布局，不含配色与机制配置';
+    }
   }
 
   private flashMessage(message: string, isError = false): void {
@@ -512,7 +977,7 @@ export class StudioController {
   }
 }
 
-/* ---------------- DOM 小工具（集中管理，禁 innerHTML 注入业务字符串） ---------------- */
+/* ---------------- DOM 小工具（集中管理，禁止用 HTML 字符串注入业务内容） ---------------- */
 
 /** 特殊砖在工作台里的底色（与游戏内贴图徽记风格呼应）。 */
 const SPECIAL_BRICK_STUDIO_FILL: Record<'BOMB' | 'PRISM' | 'CORE', string> = {
@@ -562,6 +1027,20 @@ function el(tag: string, className: string): HTMLElement {
   const node = document.createElement(tag);
   node.className = className;
   return node;
+}
+
+/** 保存时间格式化（浏览器本地时区，避免 toLocaleString 在不同环境下文案漂移）。 */
+function formatSavedAt(savedAt: number): string {
+  if (!Number.isFinite(savedAt) || savedAt <= 0) return '未知时间';
+  const date = new Date(savedAt);
+  const pad = (value: number): string => (value < 10 ? `0${value}` : String(value));
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** 文件名净化：去掉路径分隔符等危险字符，避免导出文件名被系统改写。 */
+function safeFileName(name: string): string {
+  const cleaned = name.replace(/[\\/:*?"<>|]/g, '_').trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 60) : STUDIO_LEVEL_ID;
 }
 
 function section(title: string): HTMLElement {

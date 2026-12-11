@@ -12,6 +12,7 @@ import {
   definitionFromCells,
   encodeRLE,
   decodeRLE,
+  normalizeDropConfig,
   toRuntimeConfig,
   validateDefinition,
   serializeDefinition,
@@ -122,6 +123,50 @@ test('toRuntimeConfig 映射 mechanics.initialSkills 到 core 字段名', () => 
   assert.equal(cfg.initialSkills?.multiLaunchCount, 3);
   assert.equal(cfg.initialSkills?.tripleSplitCount, 2);
   assert.equal(cfg.cells!.length, COLS * ROWS);
+});
+
+test('toRuntimeConfig 映射 mechanics.drops，缺省时本关不掉落', () => {
+  const cells = createEmptyCells(COLS, ROWS);
+  cells[2 * COLS + 2] = makeNormalCell(1, 0);
+  const withoutDrops = definitionFromCells({
+    id: 'no-drops',
+    name: '不掉落',
+    cells,
+    cols: COLS,
+    rows: ROWS,
+  });
+  assert.equal(toRuntimeConfig(withoutDrops).mechanics?.drops, undefined, '缺省必须是不掉落');
+
+  const withDrops = definitionFromCells({
+    id: 'drops',
+    name: '掉落',
+    cells,
+    cols: COLS,
+    rows: ROWS,
+    mechanics: { drops: { chance: 0.24, penaltyRatio: 0.18, cooldownSec: 1.5, maxIdleSec: 10 } },
+  });
+  const drops = toRuntimeConfig(withDrops).mechanics?.drops;
+  assert.equal(drops?.chance, 0.24);
+  assert.equal(drops?.penaltyRatio, 0.18);
+  assert.equal(drops?.cooldownSec, 1.5);
+  assert.equal(drops?.maxIdleSec, 10);
+});
+
+test('normalizeDropConfig：非法数值一律作废（保持「缺省 = 不掉落」）', () => {
+  assert.equal(normalizeDropConfig(undefined), null);
+  // 概率 / 惩罚占比必须是有限数
+  assert.equal(normalizeDropConfig({ chance: Number.NaN, penaltyRatio: 0.2 }), null);
+  assert.equal(normalizeDropConfig({ chance: 0.2, penaltyRatio: Number.POSITIVE_INFINITY }), null);
+  // 冷却不能为负
+  assert.equal(normalizeDropConfig({ chance: 0.2, penaltyRatio: 0.2, cooldownSec: -1 }), null);
+  // 保底间隔不能为负
+  assert.equal(normalizeDropConfig({ chance: 0.2, penaltyRatio: 0.2, maxIdleSec: -3 }), null);
+  // 越界数值夹到 0~1
+  assert.equal(normalizeDropConfig({ chance: 5, penaltyRatio: -2 })?.chance, 1);
+  assert.equal(normalizeDropConfig({ chance: 5, penaltyRatio: -2 })?.penaltyRatio, 0);
+  // maxIdleSec = 0 表示「不覆盖内核默认」，直接省略该字段
+  const zero = normalizeDropConfig({ chance: 0.2, penaltyRatio: 0.2, maxIdleSec: 0 });
+  assert.equal(zero?.maxIdleSec, undefined);
 });
 
 test('validateDefinition 拦截废件、放行合法件', () => {

@@ -25,7 +25,8 @@
  *   BF_CALIB_STRATEGIES  候选策略（逗号分隔，默认 8 种）
  *   BF_CALIB_RATIOS      候选残局阈值（逗号分隔，默认 0.08,0.12,0.2,0.3）
  *   BF_CALIB_JOBS        并发进程数（默认 4）
- *   BF_CALIB_FULL        设为 1 时跑「策略 × 阈值」全网格（640 次，很慢）；
+ *   BF_CALIB_FULL        设为 1 时跑「策略 × 阈值 × 球群规模 × 瞄准权重」全网格
+ *                        （`BF_CALIB_RATIOS` 只给一个值时固定该关当前阈值）；
  *                        默认只固定每关现有策略、只扫阈值（80 次）
  *   BF_CALIB_DRY         设为 1 时只打印结果、不写文件
  */
@@ -33,7 +34,12 @@ import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { BUILTIN_LEVEL_STRATEGIES } from '../src/game/levels/builtinLevelStrategies.js';
+import {
+  BUILTIN_LEVEL_STRATEGIES,
+  DEFAULT_BUILTIN_LEVEL_STRATEGY,
+  type BuiltinLevelStrategy,
+} from '../src/game/levels/builtinLevelStrategies.js';
+import { BUILTIN_LEVEL_COUNT } from '../src/game/levels/builtinLevels.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TSX = path.join(ROOT, 'node_modules', '.bin', 'tsx');
@@ -163,7 +169,7 @@ function runOne(
 }
 
 async function main(): Promise<void> {
-  const levelList = LEVELS.length > 0 ? LEVELS : Array.from({ length: 20 }, (_, i) => i + 1);
+  const levelList = LEVELS.length > 0 ? LEVELS : Array.from({ length: BUILTIN_LEVEL_COUNT }, (_, i) => i + 1);
   const targets: Array<{
     level: number;
     strategy: string;
@@ -178,11 +184,15 @@ async function main(): Promise<void> {
     const knownStrategy = plan?.strategy ?? 'deep';
     const knownRatio = plan?.endgameRatio ?? 0.12;
     if (FULL) {
-      // 全策略扫描：固定该关**当前**残局阈值，只换目标策略
-      // （阈值维度由「阈值扫描模式」单独标定，避免组合爆炸）。
+      // 全网格扫描：目标策略 × 残局阈值 × 球群规模 × 瞄准权重。
+      // `BF_CALIB_RATIOS` 只给一个值时退化为「固定该关当前阈值」，
+      // 保持与旧版行为兼容。
+      const ratios = RATIOS.length > 0 ? RATIOS : [knownRatio];
       for (const strategy of CANDIDATES) {
-        for (const group of groups) {
-          for (const aim of aims) targets.push({ level, strategy, ratio: knownRatio, group, aim });
+        for (const ratio of ratios) {
+          for (const group of groups) {
+            for (const aim of aims) targets.push({ level, strategy, ratio, group, aim });
+          }
         }
       }
     } else if (groups.length > 1 && RATIOS.length > 1) {
@@ -274,7 +284,10 @@ async function main(): Promise<void> {
   }
 
   // 与旧表合并：本轮没跑到的关卡保留原条目（避免局部标定把表写残）。
-  const merged = BUILTIN_LEVEL_STRATEGIES.slice();
+  const merged: BuiltinLevelStrategy[] = [];
+  for (let i = 0; i < BUILTIN_LEVEL_COUNT; i += 1) {
+    merged.push(BUILTIN_LEVEL_STRATEGIES[i] ?? DEFAULT_BUILTIN_LEVEL_STRATEGY);
+  }
   for (const level of levelList) {
     const attempt = best.get(level);
     const previous = merged[level - 1];

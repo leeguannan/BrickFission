@@ -24,11 +24,10 @@ import {
   FIXED_DT,
   PADDLE_Y,
   REVIVE_BALL_COUNT,
-  SKILL_REFILL_COUNT,
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from '../game/core/constants.js';
-import type { GameEvent, LevelRuntimeConfig, RogueBuffId } from '../game/core/types.js';
+import type { DropKind, GameEvent, LevelRuntimeConfig, RogueBuffId } from '../game/core/types.js';
 import { findRogueBuff } from '../game/core/RogueSystem.js';
 import {
   BUILTIN_LEVEL_COUNT,
@@ -40,14 +39,24 @@ import {
   STEP3_DEMO_LEVELS,
   getStep3RuntimeConfig,
 } from '../game/levels/step3Levels.js';
+import {
+  STEP4_TRIAL_LEVEL_COUNT,
+  STEP4_TRIAL_LEVELS,
+  getStep4RuntimeConfig,
+} from '../game/levels/step4Levels.js';
+import type { LevelDefinition } from '../game/levels/LevelSchema.js';
 import type { IAudioEngine } from '../game/audio/IAudioEngine.js';
 import { WebAudioEngine } from '../game/audio/WebAudioEngine.js';
 import {
   CanvasHitTester,
+  TUTORIAL_HINT_DURATION_SEC,
+  buildInfoRegions,
   buildLevelSelectRegions,
   buildModalRegions,
   buildRogueRegions,
+  buildSettingsRegions,
   buildShopRegions,
+  buildTitleRegions,
   computeContainViewport,
   computeHudLayout,
   mapDeviceLengthToLogical,
@@ -69,16 +78,24 @@ import {
 import type { ChallengeOutcome, ChallengeSession } from '../game/levels/challengeSession.js';
 import { extractChallengeCode } from '../game/levels/challengeCode.js';
 import {
+  LEVELS_PER_CHAPTER,
+  LEVEL_TAB_COUNT,
+  TRIAL_TAB_INDEX,
+  chapterOfLevelIndex,
+  chapterStartIndex,
+} from '../game/levels/chapters.js';
+import {
   SKIN_CATALOG,
   canAffordSkin,
   canTrialSkin,
-  consumeSkillCredit,
   findSkin,
-  grantClearReward,
   isSkinUnlocked,
-  recordBestTime,
+  nextStarGapSec,
+  settleClear,
+  starsOf,
   unlockNextLevel,
   unlockSkin,
+  type ClearSettlement,
 } from '../game/platform/Progression.js';
 import {
   WechatAdapter,
@@ -89,19 +106,30 @@ import {
 import { Canvas2DRenderer, MAX_DPR, type RendererDebugCounters } from '../game/render/Canvas2DRenderer.js';
 import {
   CanvasHudRenderer,
+  MECH_BADGE_BOSS,
+  MECH_BADGE_LASER,
+  MECH_BADGE_NET,
+  MECH_BADGE_REGEN,
+  MECH_BADGE_ROGUE,
   type CanvasHudModel,
+  type CanvasInfoModel,
   type CanvasLevelSelectModel,
   type CanvasLevelTile,
+  type CanvasMechanicsModel,
   type CanvasModalAction,
   type CanvasModalModel,
+  type CanvasResultModel,
   type CanvasRogueCard,
   type CanvasRogueModel,
+  type CanvasSettingsModel,
   type CanvasShopEntry,
   type CanvasShopModel,
+  type CanvasTitleModel,
 } from '../game/render/CanvasHudRenderer.js';
 import type { DirtyBrickUpdate, GameSnapshot, RenderContextData } from '../game/render/IRenderer.js';
 import { RING_COLOR_CYAN, RING_COLOR_GOLD, RING_COLOR_ROSE } from '../game/render/RingEffectPool.js';
 import { HINT_FEVER, HINT_PRECISE } from '../game/render/HintPool.js';
+import { resolveRewardedAdUnitId } from './wechatPackConfig.js';
 
 /* ------------------------------------------------------------------ */
 /* 触摸事件结构（不引用任何 wx 全局类型）                                */
@@ -169,6 +197,91 @@ export interface WechatGameOptions {
 const MAX_FRAME_DT = 1 / 20;
 /** 击碎单砖的粒子数（与 Web 端口径一致）。 */
 const PARTICLE_COUNTS = [2, 3] as const;
+/** 裂变试炼（Step 4）关卡在全局关卡序号里的起点（20 内置 + 3 个 Step 3 演示关）。 */
+const STEP4_START_INDEX = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+/** 标题页最低渲染间隔（毫秒）：标题页只有缓慢的悬浮 / 呼吸动效，≈30fps 足够，省一半填充率。 */
+const TITLE_MIN_FRAME_MS = 31;
+/** 通关后先让庆祝爆裂播完、再弹结算窗的延迟（秒）。 */
+const WIN_MODAL_DELAY_SEC = 0.55;
+
+/* ------------------------------------------------------------------ */
+/* 新手引导（4 步，非阻塞提示式）                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 第 1 步文案：与 READY_AIM 的**既有**瞄准提示同一句。
+ *
+ * 引导第 1 步直接复用这条提示（绘制层在 `aimHint` 存在时不再画引导提示条），
+ * 因此不会出现「两层气泡叠在一起」。
+ */
+const AIM_HINT_TEXT = '拖动瞄准，松手发球';
+/** 第 2 步：首次出现奖励胶囊。 */
+const TUTORIAL_HINT_REWARD_TEXT = '接住青色或金色胶囊获得强化';
+/** 第 3 步：首次出现惩罚胶囊。 */
+const TUTORIAL_HINT_PENALTY_TEXT = '绯红或紫色胶囊要躲开';
+/** 第 4 步：首次接住任意胶囊。 */
+const TUTORIAL_HINT_CAUGHT_TEXT = '效果有时限，同类可叠加';
+
+/** 里程碑位：瞄准（由既有提示承载，不单独画提示条）。 */
+const TUTORIAL_MILESTONE_AIM = 1;
+/** 里程碑位：出现过奖励胶囊。 */
+const TUTORIAL_MILESTONE_REWARD = 2;
+/** 里程碑位：出现过惩罚胶囊。 */
+const TUTORIAL_MILESTONE_PENALTY = 4;
+/** 里程碑位：接住过任意胶囊。 */
+const TUTORIAL_MILESTONE_CAUGHT = 8;
+/** 需要用提示条承载的里程碑（第 1 步复用既有瞄准提示，不在其中）。 */
+const TUTORIAL_HINT_MILESTONES =
+  TUTORIAL_MILESTONE_REWARD | TUTORIAL_MILESTONE_PENALTY | TUTORIAL_MILESTONE_CAUGHT;
+
+/** 里程碑位 → 提示文案（运行期零分配：全部是模块级常量）。 */
+function tutorialHintTextOf(bit: number): string {
+  if (bit === TUTORIAL_MILESTONE_REWARD) return TUTORIAL_HINT_REWARD_TEXT;
+  if (bit === TUTORIAL_MILESTONE_PENALTY) return TUTORIAL_HINT_PENALTY_TEXT;
+  if (bit === TUTORIAL_MILESTONE_CAUGHT) return TUTORIAL_HINT_CAUGHT_TEXT;
+  return '';
+}
+
+/* ------------------------------------------------------------------ */
+/* 隐私政策 / 帮助与反馈（宿主能力不可用时的内置回退文本）                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 内置隐私政策（`wx.openPrivacyContract` 不可用时的回退）。
+ *
+ * 内容必须**如实**描述本项目的实际行为，不得编造公司名、地址、邮箱或联系方式：
+ * 本项目不请求任何网络域名、没有后端、存档只写本地存储、不收集个人身份信息，
+ * 唯一的第三方能力是微信激励视频广告。
+ */
+export const PRIVACY_POLICY_PARAGRAPHS: readonly string[] = [
+  '《碎砖大裂变》是一款完全离线运行的小游戏。游戏不请求任何网络域名，也没有后端服务器；你的设备信息、位置、通讯录、相册与麦克风都不会被上传到任何服务器。',
+  '游戏进度、关卡解锁记录、金币与皮肤解锁状态等存档数据，只通过微信小游戏的本地存储接口（wx.setStorageSync）写入你自己的设备本地存储。它们不会同步到微信账号或其它设备；卸载小游戏或清除缓存后，这些数据会被一并删除。',
+  '游戏不收集姓名、电话号码、证件号码、邮箱地址等个人身份信息，也不建立用户账号体系。你在游戏中的操作（击碎砖块、接住道具、分数与用时）只在本机用于计算关卡结算与个人最佳成绩。',
+  '游戏唯一的第三方能力是微信激励视频广告：只有你在「复活续关」「金币翻倍」「皮肤试用」时主动点击观看，才会由微信广告平台展示。除这一项由微信平台承接的广告展示外，游戏不接入、不使用任何其它第三方服务。',
+];
+
+/**
+ * 内置「帮助与反馈」（`wx.openCustomerServiceConversation` 不可用时的回退）。
+ *
+ * 只写**微信平台自带**的反馈入口，绝不编造客服电话、邮箱或微信号。
+ */
+export const SUPPORT_ARTICLE_PARAGRAPHS: readonly string[] = [
+  '常见问题：进度不见了怎么办？—— 存档保存在本机。卸载小游戏、清除小游戏缓存或更换设备都会导致进度丢失，重装后不会自动恢复旧进度。',
+  '常见问题：金币翻倍 / 复活续关没有生效？—— 激励视频需要完整观看才会发放奖励，中途退出不发放；另外同一时刻只会播放一条广告，请等当前广告结束后再试。',
+  '常见问题：关卡里掉下来的胶囊是什么？—— 青色或金色胶囊提供强化，绯红或紫色胶囊会造成惩罚。强化效果有持续时间，同类效果可以叠加，层数与剩余时间会显示在顶部的效果徽章上。',
+  '反馈方式：客服会话能力需要开发者在微信公众平台后台开通；若当前版本尚未开通，可从微信右上角胶囊菜单的「帮助与反馈」提交问题与建议。',
+];
+
+/* ------------------------------------------------------------------ */
+/* 分享图（微信分享卡片按 5:4 比例裁切）                                */
+/* ------------------------------------------------------------------ */
+
+/** 分享图宽高比（微信转发卡片的图片比例）。 */
+const SHARE_IMAGE_ASPECT_W = 5;
+const SHARE_IMAGE_ASPECT_H = 4;
+/** 分享图输出尺寸（像素）。 */
+const SHARE_IMAGE_WIDTH = 500;
+const SHARE_IMAGE_HEIGHT = 400;
 
 /* ------------------------------------------------------------------ */
 /* 应用主体                                                            */
@@ -200,10 +313,6 @@ export class WechatGameApp {
   private resultShown = false;
   /** 激励广告免费试用的皮肤 ID（仅本局有效，不写入存档）。 */
   private trialSkinId: string | null = null;
-  /** 本关初始技能配额（每关重置，不写盘）。 */
-  private levelQuota = { multi: 0, triple: 0 };
-  /** 全局额外技能库存（写盘，跨关保留）。 */
-  private extraStock = { multi: 0, triple: 0 };
   /** 最近一次通关的基础金币（翻倍时复用）。 */
   private winBaseCoins = 0;
   private winElapsedSec = 0;
@@ -224,9 +333,57 @@ export class WechatGameApp {
   private readonly modalHandlers: (() => void)[] = [];
   private shop: CanvasShopModel | null = null;
   private readonly shopRows: ShopRowState[] = [];
-  /** 选关面板（经典 20 关 / Step 3 挑战关分页）。 */
+  /** 选关面板（4 个章节页签 + 试炼页签）。 */
   private levelSelect: CanvasLevelSelectModel | null = null;
-  private levelSelectTab: 'classic' | 'step3' = 'classic';
+  private levelSelectTab = 0;
+  /** 选关面板是从哪一屏打开的（关闭时回到那一屏）。 */
+  private levelSelectFrom: 'title' | 'game' = 'game';
+  /** 当前界面：标题页 / 局内。 */
+  private screen: 'title' | 'game' = 'title';
+  /** 设置面板（null 表示未打开）。 */
+  private settings: CanvasSettingsModel | null = null;
+  /** 长文本弹窗（隐私政策 / 帮助与反馈；null 表示未打开）。 */
+  private info: CanvasInfoModel | null = null;
+
+  /* ---------------- 新手引导（零分配：位掩码 + 常量文案） ---------------- */
+
+  /** 引导是否正在播放。 */
+  private tutorialActive = false;
+  /** 已达成的里程碑位掩码。 */
+  private tutorialMilestones = 0;
+  /** 已展示过提示的里程碑位掩码。 */
+  private tutorialHintShown = 0;
+  /** 当前提示文案（空串 = 无提示）。 */
+  private tutorialHintText = '';
+  /** 当前提示剩余时间（秒）；到点自动消失。 */
+  private tutorialHintSec = 0;
+
+  /** 分享图临时文件路径（空串 = 不带图分享）。 */
+  private shareImagePath = '';
+  /** 过关结算信息（null 表示当前弹窗不是结算弹窗）。 */
+  private result: CanvasResultModel | null = null;
+  /** 当前关卡的运行期配置（机制徽章判定用；引擎不暴露 level）。 */
+  private levelConfig!: LevelRuntimeConfig;
+  /** 最近一次通关结算（翻倍 / 延迟弹窗复用）。 */
+  private winSettlement: ClearSettlement | null = null;
+  /** 通关后距离弹出结算窗还剩多少秒（0 = 没有待弹结算）。 */
+  private pendingWinSec = 0;
+  /** 标题页上一帧的呈现时刻（rAF 时间戳，毫秒；用于 ≈30fps 隔帧）。 */
+  private titleRenderedAt = Number.NEGATIVE_INFINITY;
+  /** 局内机制徽章模型（跨帧复用，零分配）。 */
+  private readonly mechanicsModel: CanvasMechanicsModel = {
+    laserCharge: 0,
+    laserEvery: 0,
+    netCharges: 0,
+    netMaxCharges: 0,
+    regen: false,
+  };
+  /** 标题页模型（跨帧复用，零分配）。 */
+  private readonly titleModel: CanvasTitleModel = {
+    startSubLabel: '',
+    starsEarned: 0,
+    starsTotal: 0,
+  };
 
   /** 弹窗是否因为 UI 而暂停了物理（关闭时需要恢复）。 */
   private pausedByUi = false;
@@ -304,13 +461,18 @@ export class WechatGameApp {
         return g.performance ? g.performance.now() : Date.now();
       });
 
-    this.adapter = new WechatAdapter({ api: this.api, adUnitId: options.adUnitId });
+    // 激励视频广告位：显式注入优先；未注入时用打包期注入值（都没有则适配器退回自身占位默认值）。
+    this.adapter = new WechatAdapter({
+      api: this.api,
+      adUnitId: options.adUnitId ?? resolveRewardedAdUnitId(),
+    });
     this.audio = new WebAudioEngine({
       contextFactory: () => this.adapter.createAudioContext() as unknown as AudioContext,
     });
     this.save = this.adapter.loadSaveData();
     this.muted = this.save.muted;
     this.engine = this.createEngine(getBuiltinRuntimeConfig(0));
+    this.refreshTitleModel();
     // 初始瞄准角度作为「上一帧画面」的基准，避免首帧被误判为画面变化。
     this.lastStaticAimAngle = this.engine.currentAimAngle;
 
@@ -403,6 +565,7 @@ export class WechatGameApp {
     this.adapter.onMemoryWarning(() => this.releaseMemory());
 
     this.audio.setMuted(this.muted);
+    this.audio.setMusicMuted(this.save.musicMuted);
     this.adapter.writeSaveData(this.save);
 
     // Milestone 8 / Step 4：好友转发进入 → 启动参数里带挑战码。
@@ -445,7 +608,9 @@ export class WechatGameApp {
 
     this.engine.update(dt);
     this.consumeEvents();
-    this.renderFrameIfNeeded(dt);
+    this.tickPendingWin(dt);
+    this.tickTutorial(dt);
+    this.renderFrameIfNeeded(dt, time);
 
     this.audio.setIntensity(this.engine.activeBallCount, this.engine.currentSpeedMultiplier);
     this.audio.update(dt);
@@ -459,7 +624,9 @@ export class WechatGameApp {
   stepFrame(dtSec: number = FIXED_DT): void {
     this.engine.update(dtSec);
     this.consumeEvents();
-    this.renderFrameIfNeeded(dtSec);
+    this.tickPendingWin(dtSec);
+    this.tickTutorial(dtSec);
+    this.renderFrameIfNeeded(dtSec, Number.NaN);
     this.audio.setIntensity(this.engine.activeBallCount, this.engine.currentSpeedMultiplier);
     this.audio.update(dtSec);
   }
@@ -475,13 +642,31 @@ export class WechatGameApp {
    * - 阶段为 `READY_AIM` / `PAUSED` / `ROGUE_CHOICE`（物理已停）；
    * - 没有任何弹窗 / 商店 / 三选一面板（面板期间保持逐帧刷新）；
    * - 没有存活粒子、没有屏幕震动；
-   * - `READY_AIM` 阶段瞄准角度未变化。
+   * - `READY_AIM` 阶段瞄准角度未变化；
+   * - **场上没有下落的胶囊、没有正在倒计时的掉落效果**（否则胶囊会卡住不刷新）。
    *
    * **边界保证**：一旦从「动」变「静」，仍会补画最后一帧（保证画面正确）；
    * 从「静」变「动」必然重画。渲染层的离屏砖层缓存与全部调试计数保持不变
    * （跳帧只是不重复画同样的像素，不影响砖层增量重绘语义）。
    */
-  private renderFrameIfNeeded(dt: number): void {
+  private renderFrameIfNeeded(dt: number, timeMs: number): void {
+    // HUD 动效计时每帧都推进（即使本帧不重绘），保证动画速度与真实时间一致。
+    this.hud.update(dt);
+
+    if (this.screen === 'title') {
+      // 标题页只有缓慢的悬浮 / 呼吸动效：真实帧循环里限制到 ≈30fps，省一半填充率。
+      // 手动步进（timeMs 为 NaN）不做限制，保证测试逐帧确定。
+      if (Number.isFinite(timeMs)) {
+        if (timeMs - this.titleRenderedAt < TITLE_MIN_FRAME_MS) return;
+        this.titleRenderedAt = timeMs;
+      }
+      this.renderFrame(dt);
+      this.lastStaticFrame = false;
+      this.lastStaticAimAngle = this.engine.currentAimAngle;
+      return;
+    }
+    this.titleRenderedAt = Number.NEGATIVE_INFINITY;
+
     const staticNow = this.isStaticScene();
     if (!staticNow || !this.lastStaticFrame) {
       this.renderFrame(dt);
@@ -492,12 +677,20 @@ export class WechatGameApp {
 
   /** 当前画面是否处于「完全静止」状态（可安全跳过重绘与全屏 blit）。 */
   private isStaticScene(): boolean {
+    // 标题页有持续的悬浮 / 呼吸动效；HUD 动效（面板进出场、按下反馈、星级、金币滚动）期间也必须逐帧重绘。
+    if (this.screen === 'title') return false;
+    if (this.hud.hasActiveMotion()) return false;
     const phase = this.engine.currentPhase;
     if (phase !== 'READY_AIM' && phase !== 'PAUSED' && phase !== 'ROGUE_CHOICE') return false;
-    if (this.modal || this.shop || this.rogue) return false;
+    if (this.modal || this.shop || this.rogue || this.levelSelect || this.settings || this.info) {
+      return false;
+    }
     if (this.renderer.getActiveParticleCount() > 0) return false;
     if (this.renderer.hasActiveShake()) return false;
     if (this.renderer.hasActiveEffects()) return false;
+    // 局内掉落道具：胶囊在下落、效果在倒计时 → 画面仍在动，不能跳帧。
+    const drops = this.engine.dropSnapshot;
+    if (drops.activeCapsuleCount > 0 || drops.activeEffectCount > 0) return false;
     if (phase === 'READY_AIM') {
       // 瞄准角度变了 → 瞄准线要重画。
       if (this.engine.currentAimAngle !== this.lastStaticAimAngle) return false;
@@ -523,7 +716,7 @@ export class WechatGameApp {
 
   private renderFrame(dt: number): void {
     const e = this.engine;
-    this.dirtyBricks.length = 0;
+    const inTitle = this.screen === 'title';
 
     const s = this.snapshot;
     s.phase = e.currentPhase;
@@ -532,7 +725,9 @@ export class WechatGameApp {
     s.paddle = e.paddle;
     s.balls = e.physics.balls;
     s.activeBallCount = e.activeBallCount;
-    s.aim = e.currentPhase === 'READY_AIM' ? e.predictAim() : null;
+    // 标题页不画瞄准线（也不必每帧新建预测数组）。
+    s.aim = !inTitle && e.currentPhase === 'READY_AIM' ? e.predictAim() : null;
+    s.attractMode = inTitle;
     s.combo = e.combo;
     s.remainingBreakable = e.remainingBreakable;
     s.totalBreakable = e.grid.totalBreakable;
@@ -542,6 +737,12 @@ export class WechatGameApp {
     s.paddleSkinId = this.effectiveSkinId;
     s.muted = this.muted;
     s.fever = e.feverSnapshot;
+    // 裂变试炼：两个快照都是引擎内的缓存对象（零分配）。
+    s.laser = e.laserSnapshot;
+    s.safetyNet = e.safetyNetSnapshot;
+    // 局内掉落道具：胶囊 / 效果快照（引擎内缓存对象，零分配）+ 挡板隐身标记。
+    s.drops = e.dropSnapshot;
+    s.paddleHidden = e.paddleHidden;
 
     const data: RenderContextData = {
       engineState: s,
@@ -551,6 +752,9 @@ export class WechatGameApp {
       fullRebuildBricks: e.consumeBrickLayoutDirty(),
     };
     this.renderer.render(data, dt);
+    // 渲染器已同步完本帧脏砖：清空，避免下一帧重复重绘。
+    // （清空必须放在 render 之后 —— 放在之前会把本帧事件上报的脏砖全部丢掉。）
+    this.dirtyBricks.length = 0;
 
     // HUD 画在逻辑画布上（与游戏画面同一张画布）。
     if (this.logicCtx) {
@@ -626,6 +830,10 @@ export class WechatGameApp {
     const stageY = this.viewOffsetY;
     const stageW = WORLD_WIDTH * this.viewScale;
     const stageH = WORLD_HEIGHT * this.viewScale;
+
+    // 长屏上下留白不再是「纯色黑条」：烘焙一层与舞台同调的星云 + 星点，
+    // 让留白看起来是同一片深空的延伸（零运行期成本，仍是每帧 1 次 blit）。
+    paintBackdropSpace(ctx, w, h, stageY, h - (stageY + stageH));
     const glow = Math.max(2, 12 * this.viewScale);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.12)';
     ctx.lineWidth = glow;
@@ -680,23 +888,23 @@ export class WechatGameApp {
         break;
       case 'PADDLE_HIT':
         this.audio.playPaddleHit(event.offsetRatio);
-        this.adapter.vibrateShort('light');
+        this.vibrate('light');
         break;
       case 'SKILL_USED':
         if (event.skill === 'MULTI_LAUNCH') this.audio.playMultiLaunch();
         else this.audio.playTripleSplit();
-        this.adapter.vibrateShort('medium');
+        this.vibrate('medium');
         this.renderer.triggerScreenShake(6, 180);
         break;
       case 'DAMAGE_OVERLOAD':
         this.renderer.triggerScreenShake(10, 260);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
         break;
       case 'ENDGAME_ASSIST':
         this.renderer.triggerScreenShake(4, 160);
         break;
       case 'BALL_LOST':
-        this.adapter.vibrateShort('light');
+        this.vibrate('light');
         break;
       case 'GAME_WON':
         this.audio.playWin();
@@ -712,7 +920,7 @@ export class WechatGameApp {
       case 'BOMB_EXPLODED':
         this.audio.playBombExplosion();
         this.renderer.triggerScreenShake(12, 320);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
         this.spawnBurstParticles(event.x, event.y, event.affectedCount + 6, 6);
         // 冲击波光环 + 极短柔闪白罩层
         this.renderer.spawnRing(event.x, event.y, RING_COLOR_GOLD, 10, 120, 0.42);
@@ -738,7 +946,7 @@ export class WechatGameApp {
         this.audio.playFeverActivate();
         this.audio.setFever(true);
         this.renderer.triggerScreenShake(16, 420);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
         this.renderer.spawnRing(WORLD_WIDTH * 0.5, 640, RING_COLOR_ROSE, 20, 260, 0.55);
         this.renderer.triggerFlash(0.4, 220);
         this.renderer.spawnHint(WORLD_WIDTH * 0.5, 880, HINT_FEVER, 0);
@@ -769,13 +977,81 @@ export class WechatGameApp {
       case 'BOSS_DEFEATED':
         this.audio.playBossDefeated();
         this.renderer.triggerScreenShake(18, 480);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
         this.renderer.spawnRing(WORLD_WIDTH * 0.5, 420, RING_COLOR_GOLD, 30, 320, 0.7);
         this.renderer.triggerFlash(0.45, 260);
+        break;
+      /* ---------------- 裂变试炼（Step 4） ---------------- */
+      case 'LASER_FIRED':
+        // 挡板左右各一束：自挡板上沿射到命中砖底边（未命中则到顶部墙体）。
+        this.renderer.spawnLaser(event.leftX, event.y, event.leftTopY);
+        this.renderer.spawnLaser(event.rightX, event.y, event.rightTopY);
+        this.audio.playPreciseCatch();
+        this.renderer.triggerScreenShake(5, 160);
+        this.vibrate('medium');
+        break;
+      case 'NET_SAVED':
+        this.renderer.spawnNetSave(event.x, event.y);
+        this.audio.playPaddleHit(0);
+        this.vibrate('medium');
+        break;
+      case 'BRICK_REGEN': {
+        // 再生回血：砖块外观随 hp 变化 → 增量重绘该格（不是受击，不闪白）+ 小光环。
+        const cell = this.engine.grid.at(event.col, event.row);
+        this.dirtyBricks.push({
+          col: event.col,
+          row: event.row,
+          cell: cell ?? { role: 'EMPTY', hp: 0, maxHp: 0, colorIndex: 0 },
+          destroyed: false,
+          flash: false,
+        });
+        this.renderer.spawnRegenPulse(event.x, event.y);
+        break;
+      }
+      /* ---------------- 局内掉落道具 ---------------- */
+      case 'DROP_SPAWNED':
+        // 胶囊出现：只给一个轻量光环提示（不打断手感、不震动）。
+        this.renderer.spawnRing(
+          event.x,
+          event.y,
+          event.kind === 'REWARD' ? RING_COLOR_GOLD : RING_COLOR_ROSE,
+          5,
+          60,
+          0.24,
+        );
+        // 新手引导：记录「首次出现奖励 / 惩罚胶囊」里程碑。
+        this.markTutorialCapsuleSpawned(event.kind);
+        break;
+      case 'DROP_CAUGHT':
+        // 接住：奖励 → 清脆音效 + 轻震动；惩罚 → 低沉音效 + 强震动。
+        if (event.kind === 'REWARD') {
+          this.audio.playPreciseCatch();
+          this.vibrate('light');
+          this.renderer.spawnRing(event.x, event.y, RING_COLOR_CYAN, 8, 90, 0.32);
+        } else {
+          this.audio.playWallHit();
+          this.vibrate('heavy');
+          this.renderer.spawnRing(event.x, event.y, RING_COLOR_ROSE, 10, 120, 0.42);
+        }
+        // 新手引导：首次接住任意胶囊 → 最后一步，引导到此结束。
+        this.markTutorialCapsuleCaught();
+        break;
+      case 'DROP_MISSED':
+        // 漏接：只给一个轻微提示（不震动）。
+        this.audio.playPaddleHit(0);
+        break;
+      case 'DROP_EXPIRED':
+        // 效果到期：无需额外反馈（徽章上的进度条已经走完）。
         break;
       default:
         break;
     }
+  }
+
+  /** 触感反馈（受「设置 → 震动」开关控制）。 */
+  private vibrate(type: 'light' | 'medium' | 'heavy'): void {
+    if (!this.save.haptics) return;
+    this.adapter.vibrateShort(type);
   }
 
   /* ---------------------------------------------------------------- */
@@ -800,7 +1076,7 @@ export class WechatGameApp {
   private closeRogueChoice(): void {
     this.rogue = null;
     this.rogueOptions = [];
-    this.hitTester.setOverlay(null);
+    this.restoreOverlay();
   }
 
   /** 玩家点击某张词条卡片。 */
@@ -841,6 +1117,8 @@ export class WechatGameApp {
       this.handleRegionTap(region);
       return;
     }
+    // 标题页不响应战场拖动（舞台只是背景）。
+    if (this.screen === 'title') return;
     this.dragging = true;
     this.lastTouchX = touch.clientX;
     this.handleAimPoint(logical.x, logical.y);
@@ -908,25 +1186,70 @@ export class WechatGameApp {
   /* ---------------------------------------------------------------- */
 
   private handleRegionTap(region: HudHitRegion): void {
+    // 通关庆祝期间（结算窗尚未弹出）不响应任何 UI，避免叠出第二个面板。
+    if (this.pendingWinSec > 0) return;
+    this.hud.press(region.id);
+    if (region.kind === 'title') {
+      switch (region.id) {
+        case 'title.start':
+          this.startFromTitle();
+          break;
+        case 'title.levels':
+          this.openLevelSelectModal();
+          break;
+        case 'title.shop':
+          this.openShop();
+          break;
+        case 'title.settings':
+          this.openSettings();
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+    if (region.kind === 'settings') {
+      switch (region.id) {
+        case 'settings.close':
+        case 'settings.back':
+          this.closeSettings();
+          break;
+        case 'settings.toggle.sfx':
+          this.toggleSfx();
+          break;
+        case 'settings.toggle.music':
+          this.toggleMusic();
+          break;
+        case 'settings.toggle.haptics':
+          this.toggleHaptics();
+          break;
+        case 'settings.privacy':
+          this.openPrivacyPolicy();
+          break;
+        case 'settings.support':
+          this.openCustomerSupport();
+          break;
+        case 'settings.tutorial':
+          this.restartTutorial();
+          break;
+        default:
+          break;
+      }
+      return;
+    }
     if (region.kind === 'hud') {
       switch (region.id) {
         case 'hud.pause':
           this.openPauseModal();
+          break;
+        case 'hud.settings':
+          this.openSettings();
           break;
         case 'hud.speed':
           this.cycleSpeed();
           break;
         case 'hud.shop':
           this.openShop();
-          break;
-        case 'hud.skill.multi':
-          this.useMultiLaunch();
-          break;
-        case 'hud.skill.triple':
-          this.useTripleSplit();
-          break;
-        case 'hud.sound':
-          this.toggleMuted();
           break;
         default:
           break;
@@ -948,9 +1271,12 @@ export class WechatGameApp {
         this.closeLevelSelect();
         return;
       }
-      if (region.id === 'level.tab.classic' || region.id === 'level.tab.step3') {
-        this.levelSelectTab = region.id === 'level.tab.classic' ? 'classic' : 'step3';
-        this.refreshLevelSelect();
+      if (region.id.startsWith('level.tab.')) {
+        const tab = Number(region.id.slice('level.tab.'.length));
+        if (Number.isInteger(tab) && tab >= 0 && tab < LEVEL_TAB_COUNT) {
+          this.levelSelectTab = tab;
+          this.refreshLevelSelect();
+        }
         return;
       }
       if (region.id.startsWith('level.pick.')) {
@@ -962,6 +1288,11 @@ export class WechatGameApp {
     if (region.kind === 'rogue') {
       const index = Number(region.id.slice('rogue.card.'.length));
       if (Number.isInteger(index)) this.pickRogueBuff(index);
+      return;
+    }
+    // 长文本弹窗（隐私政策 / 帮助与反馈）：只有一个「关闭」动作，右上角关闭按钮同义。
+    if (region.kind === 'info') {
+      this.closeInfo();
       return;
     }
     // 商店
@@ -990,33 +1321,271 @@ export class WechatGameApp {
     this.lastStaticFrame = false;
   }
 
-  private toggleMuted(): void {
+  /* ---------------------------------------------------------------- */
+  /* 设置面板（音效 / 音乐 / 震动）                                     */
+  /* ---------------------------------------------------------------- */
+
+  /** 打开设置面板（局内打开会暂停战斗）。 */
+  private openSettings(): void {
+    if (this.engine.currentPhase === 'PLAYING') {
+      this.engine.pause();
+      this.audio.setPaused(true);
+      this.pausedByUi = true;
+    }
+    this.settings = {
+      sfxOn: !this.muted,
+      musicOn: !this.save.musicMuted,
+      hapticsOn: this.save.haptics,
+      backLabel: this.screen === 'title' ? '返回标题' : '继续游戏',
+    };
+    this.hitTester.setOverlay(buildSettingsRegions());
+  }
+
+  /** 关闭设置面板（若因 UI 暂停了物理则恢复）。 */
+  private closeSettings(): void {
+    this.settings = null;
+    this.restoreOverlay();
+    this.resumeIfPausedByUi();
+  }
+
+  /** 音效开关（与音乐分离）。 */
+  private toggleSfx(): void {
     this.muted = !this.muted;
     this.audio.setMuted(this.muted);
     this.save.muted = this.muted;
     this.adapter.writeSaveData(this.save);
+    if (this.settings) this.settings.sfxOn = !this.muted;
     // 喇叭图标变了：静止帧状态下也必须立刻重绘一次。
     this.lastStaticFrame = false;
   }
 
-  private useMultiLaunch(): void {
-    if (this.engine.skillInventory.multiLaunchCount <= 0) {
-      void this.refillSkill('MULTI_LAUNCH');
-      return;
-    }
-    const result = this.engine.useMultiLaunch();
-    if (!result.used) return;
-    this.consumeSkillCredit('MULTI_LAUNCH');
+  /** 音乐开关（与音效分离）。 */
+  private toggleMusic(): void {
+    this.save.musicMuted = !this.save.musicMuted;
+    this.audio.setMusicMuted(this.save.musicMuted);
+    this.adapter.writeSaveData(this.save);
+    if (this.settings) this.settings.musicOn = !this.save.musicMuted;
+    this.lastStaticFrame = false;
   }
 
-  private useTripleSplit(): void {
-    if (this.engine.skillInventory.tripleSplitCount <= 0) {
-      void this.refillSkill('TRIPLE_SPLIT');
+  /** 震动开关。 */
+  private toggleHaptics(): void {
+    this.save.haptics = !this.save.haptics;
+    this.adapter.writeSaveData(this.save);
+    if (this.settings) this.settings.hapticsOn = this.save.haptics;
+    this.lastStaticFrame = false;
+  }
+
+  /** 若物理是被 UI 面板暂停的，关闭面板时恢复。 */
+  private resumeIfPausedByUi(): void {
+    if (!this.pausedByUi) return;
+    this.pausedByUi = false;
+    if (this.engine.currentPhase === 'PAUSED') {
+      this.engine.resume();
+      this.audio.setPaused(false);
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 新手引导（4 步，非阻塞提示式）                                    */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 新手引导触发条件：存档 `tutorialDone === false` 且**进入第 1 关**。
+   *
+   * 引导全程非阻塞：玩家可以无视提示条继续游戏，提示条到期自动消失。
+   */
+  private maybeStartTutorial(): void {
+    if (this.save.tutorialDone) return;
+    if (this.tutorialActive) return;
+    if (this.levelIndex !== 0) return;
+    this.startTutorial();
+  }
+
+  /**
+   * 开始（或重播）新手引导。
+   *
+   * 第 1 步复用 READY_AIM 的既有瞄准提示：在瞄准阶段绘制层会跳过引导提示条，
+   * 因此**不会出现两层气泡**；不在瞄准阶段（例如设置里点「重看引导」）时，
+   * 第 1 步直接记为完成，提示条作为回顾展示。
+   */
+  private startTutorial(): void {
+    this.tutorialActive = true;
+    this.tutorialMilestones = 0;
+    this.tutorialHintShown = 0;
+    this.tutorialHintText = AIM_HINT_TEXT;
+    this.tutorialHintSec = TUTORIAL_HINT_DURATION_SEC;
+    if (this.engine.currentPhase !== 'READY_AIM') {
+      this.tutorialMilestones |= TUTORIAL_MILESTONE_AIM;
+    }
+    this.lastStaticFrame = false;
+  }
+
+  /** 设置里的「重看引导」：复位引导状态并立刻重播。 */
+  private restartTutorial(): void {
+    this.save.tutorialDone = false;
+    this.adapter.writeSaveData(this.save);
+    this.startTutorial();
+    // 关掉设置面板，让玩家直接看到引导提示条。
+    this.closeSettings();
+  }
+
+  /**
+   * 推进引导（每帧调用）。
+   *
+   * - 提示条到期自动消失；
+   * - 同一时间最多一条提示：正在显示的提示没到期时，新里程碑只记账、不插队；
+   * - 提示文案变化会强制重画一帧（静态跳帧判定里要能看到它）。
+   */
+  private tickTutorial(dt: number): void {
+    const before = this.tutorialHintText;
+    // 提示倒计时（引导结束后提示仍会自然淡出）。
+    if (this.tutorialHintSec > 0) {
+      this.tutorialHintSec -= dt;
+      if (this.tutorialHintSec <= 0) {
+        this.tutorialHintSec = 0;
+        this.tutorialHintText = '';
+      }
+    }
+    if (this.tutorialActive) {
+      // 第 1 步：已发球（离开瞄准阶段）即视为完成。
+      if (
+        (this.tutorialMilestones & TUTORIAL_MILESTONE_AIM) === 0 &&
+        this.engine.currentPhase !== 'READY_AIM'
+      ) {
+        this.tutorialMilestones |= TUTORIAL_MILESTONE_AIM;
+        if (this.tutorialHintText === AIM_HINT_TEXT) {
+          this.tutorialHintText = '';
+          this.tutorialHintSec = 0;
+        }
+      }
+      // 提示空出来时，按「奖励 → 惩罚 → 接住」的优先级补下一条待显示的提示。
+      if (this.tutorialHintText === '') {
+        const bit = this.nextTutorialHintBit();
+        if (bit !== 0) {
+          this.tutorialHintText = tutorialHintTextOf(bit);
+          this.tutorialHintSec = TUTORIAL_HINT_DURATION_SEC;
+          this.tutorialHintShown |= bit;
+          // 最后一步展示完 → 引导结束，不再弹新提示。
+          if (bit === TUTORIAL_MILESTONE_CAUGHT) this.tutorialActive = false;
+        }
+      }
+    }
+    if (this.tutorialHintText !== before) this.lastStaticFrame = false;
+  }
+
+  /** 下一个待显示的提示里程碑位（0 = 没有）。 */
+  private nextTutorialHintBit(): number {
+    const pending = this.tutorialMilestones & TUTORIAL_HINT_MILESTONES & ~this.tutorialHintShown;
+    if ((pending & TUTORIAL_MILESTONE_REWARD) !== 0) return TUTORIAL_MILESTONE_REWARD;
+    if ((pending & TUTORIAL_MILESTONE_PENALTY) !== 0) return TUTORIAL_MILESTONE_PENALTY;
+    if ((pending & TUTORIAL_MILESTONE_CAUGHT) !== 0) return TUTORIAL_MILESTONE_CAUGHT;
+    return 0;
+  }
+
+  /** 里程碑：首次出现某类胶囊。 */
+  private markTutorialCapsuleSpawned(kind: DropKind): void {
+    if (!this.tutorialActive) return;
+    if (kind === 'REWARD') {
+      if ((this.tutorialMilestones & TUTORIAL_MILESTONE_REWARD) !== 0) return;
+      this.tutorialMilestones |= TUTORIAL_MILESTONE_REWARD;
       return;
     }
-    const result = this.engine.useTripleSplit();
-    if (!result.used) return;
-    this.consumeSkillCredit('TRIPLE_SPLIT');
+    if ((this.tutorialMilestones & TUTORIAL_MILESTONE_PENALTY) !== 0) return;
+    this.tutorialMilestones |= TUTORIAL_MILESTONE_PENALTY;
+  }
+
+  /**
+   * 里程碑：首次接住任意胶囊 —— 引导的最后一步。
+   *
+   * 达成后写回存档（`tutorialDone = true`），下次进入第 1 关不再自动播放。
+   */
+  private markTutorialCapsuleCaught(): void {
+    if (!this.tutorialActive) return;
+    if ((this.tutorialMilestones & TUTORIAL_MILESTONE_CAUGHT) !== 0) return;
+    this.tutorialMilestones |= TUTORIAL_MILESTONE_CAUGHT;
+    this.save.tutorialDone = true;
+    this.adapter.writeSaveData(this.save);
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 隐私政策 / 联系客服（宿主能力可缺失，均有内置回退）                */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 隐私政策入口。
+   *
+   * 优先 `wx.openPrivacyContract`（基础库 2.32.3+）；宿主不支持或调用失败时，
+   * 回退到内置的隐私政策文本弹窗。
+   */
+  private openPrivacyPolicy(): void {
+    const handled = this.adapter.openPrivacyContract(() => {
+      this.showInfo('隐私政策', PRIVACY_POLICY_PARAGRAPHS);
+    });
+    if (!handled) this.showInfo('隐私政策', PRIVACY_POLICY_PARAGRAPHS);
+  }
+
+  /**
+   * 联系客服入口。
+   *
+   * 优先 `wx.openCustomerServiceConversation`；宿主不支持或调用失败时，
+   * 回退到内置的「帮助与反馈」文本弹窗。
+   */
+  private openCustomerSupport(): void {
+    const handled = this.adapter.openCustomerServiceConversation(() => {
+      this.showInfo('帮助与反馈', SUPPORT_ARTICLE_PARAGRAPHS);
+    });
+    if (!handled) this.showInfo('帮助与反馈', SUPPORT_ARTICLE_PARAGRAPHS);
+  }
+
+  /** 打开长文本弹窗（动作按钮只有 1 个「关闭」）。 */
+  private showInfo(title: string, paragraphs: readonly string[]): void {
+    this.info = { title, paragraphs };
+    this.hitTester.setOverlay(buildInfoRegions(1));
+    this.lastStaticFrame = false;
+  }
+
+  /** 关闭长文本弹窗（回到进入前的面板）。 */
+  private closeInfo(): void {
+    if (!this.info) return;
+    this.info = null;
+    this.restoreOverlay();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 标题页                                                            */
+  /* ---------------------------------------------------------------- */
+
+  /** 标题页「开始游戏」：进入最高已解锁的内置关。 */
+  private startFromTitle(): void {
+    const target = Math.max(0, Math.min(BUILTIN_LEVEL_COUNT, this.save.unlockedLevel) - 1);
+    this.switchLevel(target);
+    this.enterGame();
+  }
+
+  /** 从标题页进入局内（舞台接管 + 开局砖阵揭示）。 */
+  private enterGame(): void {
+    if (this.screen === 'game') return;
+    this.screen = 'game';
+    this.titleRenderedAt = Number.NEGATIVE_INFINITY;
+    this.lastStaticFrame = false;
+    // 新手引导：进入第 1 关且存档未标记完成时自动播放一次。
+    this.maybeStartTutorial();
+    this.restoreOverlay();
+    this.renderer.startIntro();
+  }
+
+  /** 刷新标题页模型（开始按钮副文案 + 星级统计）。 */
+  private refreshTitleModel(): void {
+    const target = Math.max(0, Math.min(BUILTIN_LEVEL_COUNT, this.save.unlockedLevel) - 1);
+    const def = getBuiltinLevel(target);
+    const no = String(target + 1).padStart(2, '0');
+    const total = this.totalLevelCount();
+    let earned = 0;
+    for (let i = 0; i < total; i += 1) earned += starsOf(this.save, this.levelDefAt(i).id);
+    this.titleModel.startSubLabel = `第 ${no} 关 · ${def.name}`;
+    this.titleModel.starsEarned = earned;
+    this.titleModel.starsTotal = total * 3;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1024,30 +1593,32 @@ export class WechatGameApp {
   /* ---------------------------------------------------------------- */
 
   /** 打开弹窗（暂停物理，模态屏蔽 HUD）。 */
-  private showModal(title: string, body: string, actions: CanvasModalAction[], handlers: (() => void)[]): void {
+  private showModal(
+    title: string,
+    body: string,
+    actions: CanvasModalAction[],
+    handlers: (() => void)[],
+    result = false,
+  ): void {
     if (this.engine.currentPhase === 'PLAYING') {
       this.engine.pause();
       this.audio.setPaused(true);
       this.pausedByUi = true;
     }
     this.modal = { title, body, actions };
+    if (!result) this.result = null;
     this.modalHandlers.length = 0;
     for (let i = 0; i < handlers.length; i += 1) this.modalHandlers.push(handlers[i]!);
-    this.hitTester.setOverlay(buildModalRegions(this.layout, actions.length));
+    this.hitTester.setOverlay(buildModalRegions(this.layout, actions.length, result));
   }
 
   /** 关闭弹窗（若因 UI 暂停了物理则恢复）。 */
   private closeModal(): void {
     this.modal = null;
+    this.result = null;
     this.modalHandlers.length = 0;
-    this.hitTester.setOverlay(null);
-    if (this.pausedByUi) {
-      this.pausedByUi = false;
-      if (this.engine.currentPhase === 'PAUSED') {
-        this.engine.resume();
-        this.audio.setPaused(false);
-      }
-    }
+    this.restoreOverlay();
+    this.resumeIfPausedByUi();
   }
 
   /** 暂停弹窗（含「选关」入口）。 */
@@ -1082,45 +1653,60 @@ export class WechatGameApp {
       this.audio.setPaused(true);
       this.pausedByUi = true;
     }
-    this.levelSelectTab = this.levelIndex >= BUILTIN_LEVEL_COUNT ? 'step3' : 'classic';
+    this.levelSelectFrom = this.screen;
+    this.levelSelectTab =
+      this.levelIndex >= BUILTIN_LEVEL_COUNT ? TRIAL_TAB_INDEX : chapterOfLevelIndex(this.levelIndex);
     this.modal = null;
+    this.result = null;
     this.modalHandlers.length = 0;
     this.refreshLevelSelect();
   }
 
-  /** 按当前分页重建选关模型与命中区（切页 / 选关后复用）。 */
+  /** 按当前页签重建选关模型与命中区（切页 / 选关后复用）。 */
   private refreshLevelSelect(): void {
     const tab = this.levelSelectTab;
-    const isClassic = tab === 'classic';
-    const start = isClassic ? 0 : BUILTIN_LEVEL_COUNT;
-    const count = isClassic ? BUILTIN_LEVEL_COUNT : STEP3_DEMO_LEVEL_COUNT;
+    const isTrial = tab >= TRIAL_TAB_INDEX;
+    const start = isTrial ? BUILTIN_LEVEL_COUNT : chapterStartIndex(tab);
+    const count = isTrial
+      ? STEP3_DEMO_LEVEL_COUNT + STEP4_TRIAL_LEVEL_COUNT
+      : Math.min(LEVELS_PER_CHAPTER, BUILTIN_LEVEL_COUNT - start);
     const tiles: CanvasLevelTile[] = [];
+    let chapterStarsEarned = 0;
     for (let i = 0; i < count; i += 1) {
       const index = start + i;
-      const step3 = index >= BUILTIN_LEVEL_COUNT;
-      const def = step3
-        ? STEP3_DEMO_LEVELS[index - BUILTIN_LEVEL_COUNT] ?? STEP3_DEMO_LEVELS[0]!
-        : getBuiltinLevel(index);
+      const def = this.levelDefAt(index);
       const best = this.save.bestTimesSec[def.id];
+      const stars = starsOf(this.save, def.id);
+      chapterStarsEarned += stars;
       tiles.push({
         index,
         no: index + 1,
-        name: def.name ?? `关卡 ${index + 1}`,
-        // Step 3 挑战关是可选关：不做解锁校验。
-        unlocked: step3 ? true : index + 1 <= this.save.unlockedLevel,
+        name: def.name || `关卡 ${index + 1}`,
+        // 试炼关（Step 3 / Step 4）是可选关：默认全开，不做解锁校验。
+        unlocked: isTrial ? true : index + 1 <= this.save.unlockedLevel,
         cleared: best !== undefined,
         bestTimeSec: typeof best === 'number' ? best : null,
         current: index === this.levelIndex,
+        stars,
+        badges: mechanicBadgesOf(def),
       });
     }
-    const currentTile = tiles.find((tile) => tile.index === this.levelIndex) ?? null;
+    const currentDef = this.levelDefAt(this.levelIndex);
+    const currentBest = this.save.bestTimesSec[currentDef.id];
+    const currentUnlocked = this.levelIndex >= BUILTIN_LEVEL_COUNT
+      ? true
+      : this.levelIndex + 1 <= this.save.unlockedLevel;
     this.levelSelect = {
       tab,
-      currentName: currentTile ? currentTile.name : this.currentLevelName(),
+      chapterStarsEarned,
+      chapterStarsTotal: count * 3,
+      currentName: currentDef.name || this.currentLevelName(),
       currentNo: this.levelIndex + 1,
-      currentUnlocked: currentTile ? currentTile.unlocked : true,
-      currentCleared: currentTile ? currentTile.cleared : false,
-      currentBestTimeSec: currentTile ? currentTile.bestTimeSec : null,
+      currentUnlocked,
+      currentCleared: currentBest !== undefined,
+      currentBestTimeSec: typeof currentBest === 'number' ? currentBest : null,
+      currentStars: starsOf(this.save, currentDef.id),
+      currentBadges: mechanicBadgesOf(currentDef),
       tiles,
     };
     this.hitTester.setOverlay(
@@ -1131,77 +1717,122 @@ export class WechatGameApp {
   /** 关闭选关面板（回到暂停面板）。 */
   private closeLevelSelect(): void {
     this.levelSelect = null;
+    if (this.levelSelectFrom === 'title') {
+      // 标题页打开的选关面板：关掉后回到标题页。
+      this.restoreOverlay();
+      return;
+    }
     this.openPauseModal();
   }
 
   /** 在选关面板里点某一块关卡瓷砖。 */
   private pickLevel(index: number): void {
-    if (index === this.levelIndex) {
+    // 局内点当前关：只是关掉面板；从标题页点任何已解锁关：进入该关。
+    if (index === this.levelIndex && this.screen === 'game') {
       this.closeLevelSelect();
       return;
     }
-    if (index >= BUILTIN_LEVEL_COUNT) {
-      this.loadStep3Level(index - BUILTIN_LEVEL_COUNT);
-      return;
-    }
-    if (index + 1 > this.save.unlockedLevel) return;
+    if (index < BUILTIN_LEVEL_COUNT && index + 1 > this.save.unlockedLevel) return;
     this.switchLevel(index);
+    this.enterGame();
   }
 
-  /** 可选关卡总数（20 关内置 + Step 3 挑战关）。 */
+  /** 可选关卡总数（20 关内置 + 3 个 Step 3 演示关 + 4 个裂变试炼关）。 */
   private totalLevelCount(): number {
-    return BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+    return BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT + STEP4_TRIAL_LEVEL_COUNT;
   }
 
-  /** 当前关卡显示名（挑战局 / Step 3 挑战关 / 内置关）。 */
+  /** 全局关卡序号 → 关卡定义（内置 / Step 3 / Step 4）。 */
+  private levelDefAt(index: number): LevelDefinition {
+    if (index >= STEP4_START_INDEX) {
+      return STEP4_TRIAL_LEVELS[index - STEP4_START_INDEX] ?? STEP4_TRIAL_LEVELS[0]!;
+    }
+    if (index >= BUILTIN_LEVEL_COUNT) {
+      return STEP3_DEMO_LEVELS[index - BUILTIN_LEVEL_COUNT] ?? STEP3_DEMO_LEVELS[0]!;
+    }
+    return getBuiltinLevel(index);
+  }
+
+  /** 当前关卡显示名（挑战局 / 试炼关 / 内置关）。 */
   private currentLevelName(): string {
     if (this.challengeSession) return '好友挑战关';
-    if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
-      return STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? 'Step 3 挑战关';
-    }
-    return getBuiltinLevel(this.levelIndex).name;
+    return this.levelDefAt(this.levelIndex).name;
   }
 
-  /** 通关结算弹窗（含金币翻倍激励）。 */
-  private showWinModal(elapsedSec: number, baseCoins: number, doubled: boolean): void {
-    const hasNext = this.levelIndex + 1 < this.totalLevelCount();
-    const baseBody = doubled
-      ? `基础奖励 ${baseCoins} 金币已翻倍，额外到账 ${baseCoins} 金币（当前 ${this.save.coins} 金币）`
-      : `用时 ${elapsedSec.toFixed(1)} 秒 · 获得 ${baseCoins} 金币`;
+  /**
+   * 通关结算弹窗（星级 + 成绩 + 金币明细 + 金币翻倍激励）。
+   *
+   * 动作按钮恒 ≤3（docs/04 §11.2）：
+   *   - 挑战局：分享战绩 / 金币翻倍 / 重开本关；
+   *   - 普通局有下一关：下一关 / 金币翻倍 / 生成挑战码；
+   *   - 最后一关：金币翻倍 / 生成挑战码 / 重开本关。
+   * 试炼关的机制（激光 / 护网 / 再生 / Boss / 肉鸽）无法随分享码携带，
+   * 因此试炼关不提供「生成挑战码」，避免好友拿到一张没有机制的空壳图。
+   */
+  private showWinModal(settlement: ClearSettlement, doubled: boolean): void {
+    const elapsedSec = this.winElapsedSec;
     const outcome = this.challengeOutcome;
+    const hasNext = !outcome && this.levelIndex + 1 < this.totalLevelCount();
+    const canShare = outcome !== null || this.levelIndex < BUILTIN_LEVEL_COUNT;
     const actions: CanvasModalAction[] = [];
     const handlers: (() => void)[] = [];
+    const add = (id: string, label: string, primary: boolean, handler: () => void): void => {
+      actions.push({ id, label, primary });
+      handlers.push(handler);
+    };
+    const goNext = (): void => {
+      this.closeModal();
+      this.switchLevel(this.levelIndex + 1);
+    };
+    const restart = (): void => {
+      this.closeModal();
+      this.restartLevel();
+    };
+    const share = (): void => this.shareChallengeResult(elapsedSec);
+    const double = (): void => void this.watchDoubleCoins();
+
     if (outcome) {
       // 挑战局：首要动作是「分享战绩」，把成绩变成新的挑战码发给好友。
-      actions.push({ id: 'share', label: '分享战绩', primary: true });
-      handlers.push(() => this.shareChallengeResult(elapsedSec));
+      add('share', '分享战绩', true, share);
+      if (!doubled) add('double', '金币翻倍（观看激励）', false, double);
+      add('restart', '重开本关', false, restart);
+    } else if (hasNext) {
+      add('next', '下一关', true, goNext);
+      if (!doubled) add('double', '金币翻倍（观看激励）', false, double);
+      if (canShare) add('challenge', '生成挑战码', false, share);
+      else add('restart', '重开本关', false, restart);
     } else {
-      // 普通关 / Step 3 / Studio 自定义关：主动发起第一条挑战的入口。
-      actions.push({ id: 'challenge', label: '生成挑战码', primary: true });
-      handlers.push(() => this.shareChallengeResult(elapsedSec));
+      if (!doubled) add('double', '金币翻倍（观看激励）', true, double);
+      if (canShare) add('challenge', '生成挑战码', doubled, share);
+      add('restart', '重开本关', !canShare && doubled, restart);
     }
-    if (!doubled) {
-      actions.push({ id: 'double', label: '金币翻倍（观看激励）' });
-      handlers.push(() => void this.watchDoubleCoins(baseCoins));
-    }
-    if (outcome || !hasNext) {
-      // 挑战局不显示「下一关」；普通局有下一关时优先给「下一关」，
-      // 「重开本关」在暂停面板里仍可触达。
-      actions.push({ id: 'restart', label: '重开本关' });
-      handlers.push(() => {
-        this.closeModal();
-        this.restartLevel();
-      });
-    } else {
-      actions.push({ id: 'next', label: '下一关' });
-      handlers.push(() => {
-        this.closeModal();
-        this.switchLevel(this.levelIndex + 1);
-      });
-    }
+
     const title = outcome ? outcome.title : '通关！';
-    const body = outcome ? `${outcome.body}\n${baseBody}` : baseBody;
-    this.showModal(title, body, actions, handlers);
+    const body = outcome ? outcome.body : `第 ${this.levelIndex + 1} 关 · ${this.currentLevelName()}`;
+    this.result = {
+      stars: settlement.stars,
+      elapsedSec,
+      bestTimeSec: settlement.bestTimeSec,
+      newBestTime: settlement.newBestTime,
+      baseCoins: settlement.baseCoins,
+      starCoins: settlement.starCoins,
+      totalCoins: settlement.totalCoins,
+      doubled,
+      nextStarGapSec: nextStarGapSec(this.engine.levelId, elapsedSec),
+    };
+    // 分享是同步接口：分享图必须在这里（结算窗弹出时）**提前**异步生成并缓存。
+    this.prefetchShareImage();
+    this.showModal(title, body, actions, handlers, true);
+  }
+
+  /** 通关后延迟弹出结算窗（先让庆祝爆裂播完）。 */
+  private tickPendingWin(dt: number): void {
+    if (this.pendingWinSec <= 0) return;
+    this.pendingWinSec -= dt;
+    if (this.pendingWinSec > 0) return;
+    this.pendingWinSec = 0;
+    const settlement = this.winSettlement;
+    if (settlement) this.showWinModal(settlement, false);
   }
 
   /* ---------------------------------------------------------------- */
@@ -1229,13 +1860,14 @@ export class WechatGameApp {
 
   /** 载入挑战会话。 */
   private loadChallengeSession(session: ChallengeSession): void {
-    this.persistSkillStock();
     this.challengeSession = session;
     this.challengeOutcome = null;
     this.trialSkinId = null;
     this.engine = this.createEngine(session.config);
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
+    // 好友挑战直接进局内（跳过标题页）。
+    this.enterGame();
   }
 
   /** 当前关卡的可转发分享码（带我的用时）。 */
@@ -1245,6 +1877,9 @@ export class WechatGameApp {
       const builtinIndex = session.builtinLevelIndex;
       const config = session.config;
       return buildShareCode(config, builtinIndex, elapsedSec);
+    }
+    if (this.levelIndex >= STEP4_START_INDEX) {
+      return buildShareCode(getStep4RuntimeConfig(this.levelIndex - STEP4_START_INDEX), null, elapsedSec);
     }
     if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
       return buildShareCode(getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT), null, elapsedSec);
@@ -1262,7 +1897,12 @@ export class WechatGameApp {
     const code = this.currentShareCode(elapsedSec);
     if (!code) return;
     const title = `《碎砖大裂变》我用 ${elapsedSec.toFixed(1)} 秒破了这一关，来挑战我的纪录！`;
-    this.adapter.shareAppMessage({ title, query: `challenge=${code}` });
+    this.adapter.shareAppMessage({
+      title,
+      query: `challenge=${code}`,
+      // 分享图可有可无：预生成失败 / 宿主不支持时为空串 → 适配器静默回退为不带图分享。
+      imageUrl: this.shareImagePath,
+    });
     this.closeModal();
     this.showModal(
       '战绩已生成',
@@ -1270,6 +1910,45 @@ export class WechatGameApp {
       [{ id: 'ok', label: '好', primary: true }],
       [() => this.closeModal()],
     );
+  }
+
+  /**
+   * 预生成分享图（结算窗弹出时调用）。
+   *
+   * 微信的 `shareAppMessage` 是**同步**接口，图片必须提前异步导出并缓存；
+   * 导出失败或宿主不支持时静默回退为「不带图分享」，绝不报错、绝不卡住分享。
+   */
+  private prefetchShareImage(): void {
+    this.shareImagePath = '';
+    const canvas = this.mainCanvas;
+    if (!canvas) return;
+    const maxW = Math.max(1, canvas.width);
+    const maxH = Math.max(1, canvas.height);
+    // 按 5:4 裁切（微信转发卡片的图片比例）。
+    let width = Math.min(maxW, Math.round((maxH * SHARE_IMAGE_ASPECT_W) / SHARE_IMAGE_ASPECT_H));
+    let height = Math.round((width * SHARE_IMAGE_ASPECT_H) / SHARE_IMAGE_ASPECT_W);
+    if (height > maxH) {
+      height = maxH;
+      width = Math.round((height * SHARE_IMAGE_ASPECT_W) / SHARE_IMAGE_ASPECT_H);
+    }
+    width = Math.max(1, Math.min(width, maxW));
+    height = Math.max(1, Math.min(height, maxH));
+    void this.adapter
+      .exportShareImage({
+        canvas,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        destWidth: SHARE_IMAGE_WIDTH,
+        destHeight: SHARE_IMAGE_HEIGHT,
+      })
+      .then((path) => {
+        this.shareImagePath = path ?? '';
+      })
+      .catch(() => {
+        this.shareImagePath = '';
+      });
   }
 
   /** 失败复活弹窗。 */
@@ -1320,20 +1999,15 @@ export class WechatGameApp {
       this.pausedByUi = true;
     }
     this.modal = null;
+    this.result = null;
     this.hitTester.setOverlay(buildShopRegions(this.layout, this.shopRows));
   }
 
   private closeShop(): void {
     this.shop = null;
     this.shopRows.length = 0;
-    this.hitTester.setOverlay(null);
-    if (this.pausedByUi) {
-      this.pausedByUi = false;
-      if (this.engine.currentPhase === 'PAUSED') {
-        this.engine.resume();
-        this.audio.setPaused(false);
-      }
-    }
+    this.restoreOverlay();
+    this.resumeIfPausedByUi();
   }
 
   /** 装备已解锁皮肤。 */
@@ -1378,34 +2052,10 @@ export class WechatGameApp {
   /* 商业化循环                                                        */
   /* ---------------------------------------------------------------- */
 
-  /** 技能补给：观看激励 → 发放全局库存（期间自动暂停物理）。 */
-  private async refillSkill(skill: 'MULTI_LAUNCH' | 'TRIPLE_SPLIT'): Promise<void> {
-    const placement = skill === 'MULTI_LAUNCH' ? 'REFILL_SKILL_BLUE' : 'REFILL_SKILL_ORANGE';
-    const wasPlaying = this.engine.currentPhase === 'PLAYING';
-    if (wasPlaying) {
-      this.engine.pause();
-      this.audio.setPaused(true);
-    }
-    try {
-      const { rewarded } = await this.adapter.showRewardedVideo(placement);
-      if (rewarded) {
-        this.engine.grantSkill(skill, SKILL_REFILL_COUNT);
-        if (skill === 'MULTI_LAUNCH') {
-          this.extraStock.multi += SKILL_REFILL_COUNT;
-          this.save.multiLaunchStock = this.extraStock.multi;
-        } else {
-          this.extraStock.triple += SKILL_REFILL_COUNT;
-          this.save.tripleSplitStock = this.extraStock.triple;
-        }
-        this.adapter.writeSaveData(this.save);
-      }
-    } finally {
-      if (wasPlaying && this.engine.currentPhase === 'PAUSED') {
-        this.engine.resume();
-        this.audio.setPaused(false);
-      }
-    }
-  }
+  /*
+   * 说明：局内掉落道具上线后，**不再有「观看激励视频补给技能」这条链路**。
+   * 激励广告只剩两处用途：皮肤试用（`TRIAL_SKIN`）与复活续关 / 金币翻倍。
+   */
 
   /** 失败复活：观看激励 → 保留进度 + 赠送 3 颗球。 */
   private async watchRevive(): Promise<void> {
@@ -1419,12 +2069,15 @@ export class WechatGameApp {
   }
 
   /** 过关金币翻倍：看完激励再发一份基础奖励，并重新弹出结算窗。 */
-  private async watchDoubleCoins(baseCoins: number): Promise<void> {
+  /** 过关金币翻倍：看完激励再发一份本次结算金币（基础 + 星级），并刷新结算窗。 */
+  private async watchDoubleCoins(): Promise<void> {
+    const settlement = this.winSettlement;
+    if (!settlement) return;
     const { rewarded } = await this.adapter.showRewardedVideo('DOUBLE_CLEAR_REWARD');
     if (!rewarded) return;
-    this.save.coins += baseCoins;
+    this.save.coins += settlement.totalCoins;
     this.adapter.writeSaveData(this.save);
-    this.showWinModal(this.winElapsedSec, baseCoins, true);
+    this.showWinModal(settlement, true);
   }
 
   /* ---------------------------------------------------------------- */
@@ -1432,63 +2085,32 @@ export class WechatGameApp {
   /* ---------------------------------------------------------------- */
 
   private createEngine(level: LevelRuntimeConfig): GameEngine {
-    this.levelQuota = {
-      multi: level.initialSkills?.multiLaunchCount ?? 0,
-      triple: level.initialSkills?.tripleSplitCount ?? 0,
-    };
-    this.extraStock = {
-      multi: this.save.multiLaunchStock,
-      triple: this.save.tripleSplitStock,
-    };
+    this.levelConfig = level;
     return new GameEngine({
       level,
+      // 技能（连发 / 分裂）已全部改为**局内掉落**获得：UI 不再有任何补给入口，
+      // 这里只把关卡配置里的初始配额交给引擎（引擎内部仍可用于瞬发掉落物）。
       initialSkills: {
-        multiLaunchCount: this.levelQuota.multi + this.extraStock.multi,
-        tripleSplitCount: this.levelQuota.triple + this.extraStock.triple,
+        multiLaunchCount: level.initialSkills?.multiLaunchCount ?? 0,
+        tripleSplitCount: level.initialSkills?.tripleSplitCount ?? 0,
       },
     });
-  }
-
-  private persistSkillStock(): void {
-    this.save.multiLaunchStock = this.extraStock.multi;
-    this.save.tripleSplitStock = this.extraStock.triple;
-    this.adapter.writeSaveData(this.save);
-  }
-
-  private consumeSkillCredit(skill: 'MULTI_LAUNCH' | 'TRIPLE_SPLIT'): void {
-    const isBlue = skill === 'MULTI_LAUNCH';
-    const next = consumeSkillCredit({
-      quota: isBlue ? this.levelQuota.multi : this.levelQuota.triple,
-      extra: isBlue ? this.extraStock.multi : this.extraStock.triple,
-    });
-    if (isBlue) {
-      this.levelQuota.multi = next.quota;
-      this.extraStock.multi = next.extra;
-      if (next.usedExtra) {
-        this.save.multiLaunchStock = next.extra;
-        this.adapter.writeSaveData(this.save);
-      }
-    } else {
-      this.levelQuota.triple = next.quota;
-      this.extraStock.triple = next.extra;
-      if (next.usedExtra) {
-        this.save.tripleSplitStock = next.extra;
-        this.adapter.writeSaveData(this.save);
-      }
-    }
   }
 
   /** 切换关卡（未解锁则忽略）。 */
   private switchLevel(index: number): void {
     const total = this.totalLevelCount();
     const safe = Math.max(0, Math.min(total - 1, index));
-    // Step 3 演示关是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
+    // 试炼关（Step 3 / Step 4）是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
+    if (safe >= STEP4_START_INDEX) {
+      this.loadStep4Level(safe - STEP4_START_INDEX);
+      return;
+    }
     if (safe >= BUILTIN_LEVEL_COUNT) {
       this.loadStep3Level(safe - BUILTIN_LEVEL_COUNT);
       return;
     }
     if (safe + 1 > this.save.unlockedLevel) return;
-    this.persistSkillStock();
     this.levelIndex = safe;
     this.trialSkinId = null;
     this.challengeSession = null;
@@ -1505,7 +2127,6 @@ export class WechatGameApp {
    */
   loadStep3Level(index: number): void {
     const safe = Math.max(0, Math.min(STEP3_DEMO_LEVEL_COUNT - 1, index));
-    this.persistSkillStock();
     this.levelIndex = BUILTIN_LEVEL_COUNT + safe;
     this.trialSkinId = null;
     this.challengeSession = null;
@@ -1515,31 +2136,69 @@ export class WechatGameApp {
     this.afterLevelReload();
   }
 
+  /**
+   * 裂变试炼（Step 4）：载入试炼关（激光回廊 / 护网深渊 / 再生矩阵 / 裂变终章）。
+   *
+   * 公开方法，供 UI 入口与 Node 伪宿主测试直接调用。
+   */
+  loadStep4Level(index: number): void {
+    const safe = Math.max(0, Math.min(STEP4_TRIAL_LEVEL_COUNT - 1, index));
+    this.levelIndex = STEP4_START_INDEX + safe;
+    this.trialSkinId = null;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
+    this.engine = this.createEngine(getStep4RuntimeConfig(safe));
+    this.renderer.setSkin(this.effectiveSkinId);
+    this.afterLevelReload();
+  }
+
+  /**
+   * 载入一个自定义关卡运行配置（好友挑战 / 掉落试炼等扩展入口共用）。
+   *
+   * 公开方法，供 UI 入口与 Node 伪宿主测试直接调用；载入后直接进入局内。
+   */
+  loadRuntimeLevel(config: LevelRuntimeConfig): void {
+    this.trialSkinId = null;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
+    this.engine = this.createEngine(config);
+    this.renderer.setSkin(this.effectiveSkinId);
+    this.afterLevelReload();
+    this.enterGame();
+  }
+
   /** 重开本关。 */
   private restartLevel(): void {
-    this.persistSkillStock();
     this.trialSkinId = null;
-    const level = this.challengeSession
-      ? this.challengeSession.config
-      : this.levelIndex >= BUILTIN_LEVEL_COUNT
-        ? getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT)
-        : getBuiltinRuntimeConfig(this.levelIndex);
-    this.engine = this.createEngine(level);
+    // `levelConfig` 始终是当前引擎所用的那份配置（内置 / 试炼 / 挑战局都算）。
+    this.engine = this.createEngine(this.levelConfig);
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
   }
 
   private afterLevelReload(): void {
     this.resultShown = false;
+    this.pendingWinSec = 0;
+    this.winSettlement = null;
     this.dirtyBricks.length = 0;
     this.modal = null;
+    this.result = null;
     this.shop = null;
     this.levelSelect = null;
+    this.settings = null;
+    this.rogue = null;
+    this.rogueOptions = [];
     this.modalHandlers.length = 0;
     this.shopRows.length = 0;
-    this.hitTester.setOverlay(null);
+    // 本关是否开启掉落道具变了 → HUD 要不要预留「效果徽章行」也随之变化。
+    if (this.layout.dropBadges !== this.dropBadgesEnabled) {
+      this.rebuildLayout(this.adapter.getSystemMetrics());
+    }
+    this.restoreOverlay();
     this.pausedByUi = false;
     this.audio.setPaused(false);
+    // 开局砖阵揭示：每次（重）开一关都播一遍（砖层仍只有 1 次 blit）。
+    this.renderer.startIntro();
     // 切关：砖阵已换，旧关卡的网格/贴图引用无人使用，主动回收一次内存。
     this.releaseMemory();
   }
@@ -1547,6 +2206,16 @@ export class WechatGameApp {
   /** 当前生效皮肤（试用优先于存档选中项）。 */
   private get effectiveSkinId(): string {
     return this.trialSkinId ?? this.save.selectedPaddleSkin;
+  }
+
+  /**
+   * 本关是否开启局内掉落道具（决定 HUD 是否预留一行「效果徽章」空间）。
+   *
+   * 关卡配置里 `mechanics.drops.chance > 0` 即视为开启。
+   */
+  private get dropBadgesEnabled(): boolean {
+    const drops = this.levelConfig.mechanics?.drops;
+    return !!drops && drops.chance > 0;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1566,30 +2235,31 @@ export class WechatGameApp {
       : null;
 
     const firstClear = this.save.bestTimesSec[levelId] === undefined;
-    recordBestTime(this.save, levelId, elapsedSec);
-    // 挑战局是「别人发起的关卡」，不影响内置关卡解锁进度。
-    if (!challenge) {
+    // 星级 + 最佳用时 + 基础/星级金币一次入账（与 Web 端共用同一份结算口径）。
+    const settlement = settleClear(this.save, {
+      levelId,
+      elapsedSec,
+      remainingRatio: Math.max(0, Math.min(1, 1 - this.engine.remainingRatio)),
+      firstClear,
+    });
+    // 挑战局与试炼关都不影响内置关卡解锁进度。
+    if (!challenge && this.levelIndex < BUILTIN_LEVEL_COUNT) {
       unlockNextLevel(this.save, this.levelIndex);
     }
-
-    const remainingRatio = 1 - this.engine.remainingRatio;
-    const baseCoins = grantClearReward(this.save, {
-      remainingRatio: Math.max(0, Math.min(1, remainingRatio)),
-      firstClear,
-      doubled: false,
-    });
-    this.persistSkillStock();
     this.adapter.writeSaveData(this.save);
 
     this.winElapsedSec = elapsedSec;
-    this.winBaseCoins = baseCoins;
-    this.showWinModal(elapsedSec, baseCoins, false);
+    this.winBaseCoins = settlement.totalCoins;
+    this.winSettlement = settlement;
+    // 通关庆祝：整场碎块与火花齐爆（定长池，零分配）。
+    this.renderer.celebrate();
+    // 先让庆祝播完，再弹结算窗。
+    this.pendingWinSec = WIN_MODAL_DELAY_SEC;
   }
 
   private onLevelLost(remainingRatio: number): void {
     if (this.resultShown) return;
     this.resultShown = true;
-    this.persistSkillStock();
     this.showLoseModal(remainingRatio);
   }
 
@@ -1598,9 +2268,21 @@ export class WechatGameApp {
   /* ---------------------------------------------------------------- */
 
   private buildHudModel(): CanvasHudModel {
-    const inv = this.engine.skillInventory;
     const fever = this.engine.feverSnapshot;
+    const inTitle = this.screen === 'title';
+
+    // 机制徽章：只上报本关真正开启的机制（未开启的填 0，绘制层不占位）。
+    const mech = this.mechanicsModel;
+    const laser = this.engine.laserSnapshot;
+    const net = this.engine.safetyNetSnapshot;
+    mech.laserCharge = laser.enabled ? laser.charge : 0;
+    mech.laserEvery = laser.enabled ? laser.every : 0;
+    mech.netCharges = net.enabled ? net.charges : 0;
+    mech.netMaxCharges = net.enabled ? net.maxCharges : 0;
+    mech.regen = (this.levelConfig.mechanics?.regenSec ?? 0) > 0;
+
     return {
+      screen: this.screen,
       phase: this.engine.currentPhase,
       levelNo: this.levelIndex + 1,
       levelName: this.currentLevelName(),
@@ -1613,9 +2295,15 @@ export class WechatGameApp {
       fever,
       boss: this.engine.bossSnapshot,
       rogue: this.rogue,
-      multiLaunchCount: inv.multiLaunchCount,
-      tripleSplitCount: inv.tripleSplitCount,
-      aimHint: this.engine.currentPhase === 'READY_AIM' ? '拖动瞄准，松手发球' : '',
+      // 局内掉落道具：效果徽章行（纯展示，绘制层只取正在生效的持续效果）。
+      drops: this.engine.dropSnapshot,
+      aimHint: !inTitle && this.engine.currentPhase === 'READY_AIM' ? AIM_HINT_TEXT : '',
+      tutorialHint: this.tutorialHintText,
+      mechanics: mech,
+      title: inTitle ? this.titleModel : null,
+      settings: this.settings,
+      info: this.info,
+      result: this.result,
       modal: this.modal,
       shop: this.shop,
       levelSelect: this.levelSelect,
@@ -1667,6 +2355,8 @@ export class WechatGameApp {
       safeAreaBottom,
       bannerVisible: this.bannerVisible,
       capsuleRect: this.capsuleLogicalRect,
+      // 开启掉落道具的关卡会多预留一行「效果徽章」空间（纯展示，不占砖区）。
+      dropBadges: this.dropBadgesEnabled,
     });
     // 圆角底板 / 图标在布局变化时预烘焙到离屏小画布，主循环只 drawImage。
     // 构造函数阶段主画布尚未创建（宿主第 1 次 createCanvas 才是主画布），
@@ -1699,9 +2389,19 @@ export class WechatGameApp {
         buildLevelSelectRegions(this.layout, this.levelSelect.tiles.map((tile) => tile.index)),
       );
     } else if (this.modal) {
-      this.hitTester.setOverlay(buildModalRegions(this.layout, this.modal.actions.length));
+      this.hitTester.setOverlay(
+        buildModalRegions(this.layout, this.modal.actions.length, this.result !== null),
+      );
     } else if (this.shop) {
       this.hitTester.setOverlay(buildShopRegions(this.layout, this.shopRows));
+    } else if (this.info) {
+      // 长文本弹窗（隐私政策 / 帮助与反馈）：优先级高于设置面板本身。
+      this.hitTester.setOverlay(buildInfoRegions(1));
+    } else if (this.settings) {
+      this.hitTester.setOverlay(buildSettingsRegions());
+    } else if (this.screen === 'title') {
+      // 标题页：只响应标题页命中区（顶栏 / 底栏热区整体失效）。
+      this.hitTester.setOverlay(buildTitleRegions(this.layout));
     } else {
       this.hitTester.setOverlay(null);
     }
@@ -1714,6 +2414,36 @@ export class WechatGameApp {
   /** 当前引擎（只读用途）。 */
   get currentEngine(): GameEngine {
     return this.engine;
+  }
+
+  /** 当前界面：标题页 / 局内（只读，供测试与调试）。 */
+  get currentScreen(): 'title' | 'game' {
+    return this.screen;
+  }
+
+  /** 设置面板是否打开（只读，供测试与调试）。 */
+  get currentSettingsVisible(): boolean {
+    return this.settings !== null;
+  }
+
+  /** 当前长文本弹窗标题（空串 = 未打开；供测试与调试）。 */
+  get currentInfoTitle(): string {
+    return this.info?.title ?? '';
+  }
+
+  /** 当前新手引导提示文案（空串 = 无提示；供测试与调试）。 */
+  get currentTutorialHint(): string {
+    return this.tutorialHintText;
+  }
+
+  /** 当前分享图临时文件路径（空串 = 不带图分享；供测试与调试）。 */
+  get currentShareImagePath(): string {
+    return this.shareImagePath;
+  }
+
+  /** 最近一次通关结算（只读；未通关过为 null）。 */
+  get lastSettlement(): ClearSettlement | null {
+    return this.winSettlement;
   }
 
   /** 当前弹窗标题（空串表示无弹窗）。 */
@@ -1793,6 +2523,18 @@ export class WechatGameApp {
 /* 辅助函数                                                            */
 /* ------------------------------------------------------------------ */
 
+/** 关卡定义 → 机制徽章位掩码（选关瓷砖与当前关卡信息卡用）。 */
+function mechanicBadgesOf(def: LevelDefinition): number {
+  const mechanics = def.mechanics;
+  let badges = 0;
+  if ((mechanics?.laserEvery ?? 0) > 0) badges |= MECH_BADGE_LASER;
+  if ((mechanics?.safetyNet ?? 0) > 0) badges |= MECH_BADGE_NET;
+  if ((mechanics?.regenSec ?? 0) > 0) badges |= MECH_BADGE_REGEN;
+  if (mechanics?.bossMode === true) badges |= MECH_BADGE_BOSS;
+  if (mechanics?.roguePoolId) badges |= MECH_BADGE_ROGUE;
+  return badges;
+}
+
 /** 取第一个触点（优先 changedTouches）。 */
 function firstTouch(event: WechatTouchEvent): WechatTouchPoint | null {
   const changed = event.changedTouches;
@@ -1800,6 +2542,87 @@ function firstTouch(event: WechatTouchEvent): WechatTouchPoint | null {
   const touches = event.touches;
   if (touches && touches.length > 0) return touches[0] ?? null;
   return null;
+}
+
+/** 确定性伪随机（LCG）：保证每次烘焙出的星点分布一致。 */
+function makeBackdropRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return (): number => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+/**
+ * 烘焙屏幕底板的深空层：留白带星云 + 全屏星点（**仅烘焙期调用**，允许渐变）。
+ *
+ * 舞台内部会被逻辑画布整体覆盖，因此这里只关心上下（及左右）留白带的观感：
+ *  - 留白带里放 2~3 团柔和光雾，避免大面积纯色；
+ *  - 全屏撒一层稀疏星点，少数亮星带十字星芒，与舞台内尘埃层同一套配色。
+ *
+ * @param bandTop 舞台上方的留白高度（设备 px）。
+ * @param bandBottom 舞台下方的留白高度（设备 px）。
+ */
+function paintBackdropSpace(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  w: number,
+  h: number,
+  bandTop: number,
+  bandBottom: number,
+): void {
+  const random = makeBackdropRandom(0x2f1a55);
+
+  // 留白带光雾：只在确有留白时绘制。
+  const bands: readonly { y: number; height: number }[] = [
+    { y: 0, height: bandTop },
+    { y: h - bandBottom, height: bandBottom },
+  ];
+  for (const band of bands) {
+    if (band.height < 16) continue;
+    for (let i = 0; i < 3; i++) {
+      const x = w * (0.12 + random() * 0.76);
+      const y = band.y + band.height * (0.25 + random() * 0.5);
+      const r = Math.max(w * 0.34, band.height * 1.6);
+      const t = random();
+      const color = t < 0.4 ? '124,58,237' : t < 0.72 ? '37,99,235' : '13,148,136';
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, `rgba(${color},0.19)`);
+      g.addColorStop(0.5, `rgba(${color},0.07)`);
+      g.addColorStop(1, `rgba(${color},0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+  }
+
+  // 全屏星点：密度随面积走，封顶 260 颗（烘焙期一次性成本）。
+  const count = Math.min(260, Math.round((w * h) / 5200));
+  for (let i = 0; i < count; i++) {
+    const x = random() * w;
+    const y = random() * h;
+    const bright = random();
+    const color = bright > 0.86 ? '190,235,255' : bright > 0.62 ? '165,200,255' : '120,150,230';
+    if (bright > 0.72) {
+      // 亮星：柔光核 + 十字星芒
+      const r = 1.6 + random() * 2.2;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r * 3.2);
+      g.addColorStop(0, `rgba(${color},${0.55 + bright * 0.35})`);
+      g.addColorStop(0.35, `rgba(${color},0.18)`);
+      g.addColorStop(1, `rgba(${color},0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(x - r * 3.2, y - r * 3.2, r * 6.4, r * 6.4);
+      if (bright > 0.9) {
+        const arm = r * 4.2;
+        ctx.fillStyle = `rgba(${color},0.28)`;
+        ctx.fillRect(x - arm, y - 0.4, arm * 2, 0.8);
+        ctx.fillRect(x - 0.4, y - arm, 0.8, arm * 2);
+      }
+    } else {
+      // 暗星：1px 级小方点，省烘焙时间
+      const size = 0.8 + random() * 0.9;
+      ctx.fillStyle = `rgba(${color},${0.25 + bright * 0.45})`;
+      ctx.fillRect(x - size * 0.5, y - size * 0.5, size, size);
+    }
+  }
 }
 
 /**

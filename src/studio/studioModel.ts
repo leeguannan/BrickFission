@@ -22,6 +22,15 @@ export const SPECIAL_BRICK_HP: Readonly<Record<StudioSpecialTool, number>> = {
   CORE: 5,
 };
 
+/**
+ * 钢墙的颜色索引（与 `DEFAULT_BRICK_COLORS` 的钢灰一致）。
+ *
+ * 刻意用 7 而不是 core 默认的 0：Schema 解码时把 STEEL 的 colorIndex 强制为 7
+ * （见 `LevelSchema.cellFromPaletteEntry`），若编辑器写 0，导出的调色板会多出一个
+ * 动态符号、且再导入时颜色对不上——JSON 往返就不再等价了。
+ */
+export const STEEL_COLOR_INDEX = 7;
+
 /** 是否为 Step 2 特殊砖笔刷。 */
 export function isSpecialTool(tool: StudioTool): tool is StudioSpecialTool {
   return tool === 'BOMB' || tool === 'PRISM' || tool === 'CORE';
@@ -53,6 +62,27 @@ export function createStudioState(cols: number, rows: number): StudioState {
     selectedHp: 1,
     selectedColorIndex: 0,
   };
+}
+
+/**
+ * 改变网格尺寸（保留左上角重叠区域的砖块与当前笔刷 / 镜像设置）。
+ *
+ * 内置关卡的格宽是 `min(ARENA_WIDTH/cols, ARENA_HEIGHT/rows)`，
+ * 所以换网格尺寸 = 换砖块大小：列数越少砖越大。
+ */
+export function resizeStudioState(state: StudioState, cols: number, rows: number): StudioState {
+  const next = createStudioState(cols, rows);
+  next.mirror = state.mirror;
+  next.selectedHp = state.selectedHp;
+  next.selectedColorIndex = state.selectedColorIndex;
+  const copyCols = Math.min(cols, state.cols);
+  const copyRows = Math.min(rows, state.rows);
+  for (let r = 0; r < copyRows; r += 1) {
+    for (let c = 0; c < copyCols; c += 1) {
+      next.cells[r * cols + c] = { ...state.cells[r * state.cols + c]! };
+    }
+  }
+  return next;
 }
 
 /** 从已有单元格数组复制一份编辑状态（Studio 导入/试玩的入口）。 */
@@ -108,7 +138,7 @@ export function paintAt(state: StudioState, col: number, row: number, tool: Stud
 }
 
 function createBrushCell(state: StudioState, tool: StudioTool): BrickCell {
-  if (tool === 'STEEL') return makeSteelCell();
+  if (tool === 'STEEL') return makeSteelCell(STEEL_COLOR_INDEX);
   if (tool === 'ERASE') return makeEmptyCell();
   if (isSpecialTool(tool)) {
     // 特殊砖固定 colorIndex = 0，与 `STANDARD_PALETTE` 的 M/L/K 完全一致，

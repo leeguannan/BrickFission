@@ -10,12 +10,18 @@
 import {
   BALL_RADIUS,
   DEATH_LINE_Y,
+  DROP_FALL_ACCEL,
+  DROP_FALL_MAX_SPEED,
+  DROP_HALF_SIZE,
+  DROP_SLIPPERY_MIN,
+  DROP_SLIPPERY_PER_STACK,
+  PADDLE_FOLLOW_SPEED,
   WALL_LEFT,
   WALL_RIGHT,
   WALL_TOP,
 } from '../core/constants.js';
 import type { BrickGrid } from '../core/BrickGrid.js';
-import type { Ball } from '../core/types.js';
+import type { Ball, DropCapsule, DropId, DropSnapshot } from '../core/types.js';
 
 /** 目标砖（逻辑坐标中心）。 */
 /** 目标选取策略：'widest' 优先选偏离垂直轴最远的目标，'nearest' 优先选最近目标。 */
@@ -211,6 +217,139 @@ export function computePaddleTargetX(
   return contactX - (clamped / maxDeflectDeg) * halfWidth;
 }
 
+/* ------------------------------------------------------------------ */
+/* 局内掉落道具（奖励 / 惩罚）                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 掉落胶囊对挡板决策的影响（数据直接来自 `engine.dropSnapshot`，不复制）。
+ *
+ * 只读引用：胶囊对象池本身是定长的，决策只读不写。
+ */
+export interface DropCapsuleView {
+  /** 胶囊对象池（只有前 `activeCapsuleCount` 个是活跃的）。 */
+  capsules: readonly DropCapsule[];
+  /** 活跃胶囊数量。 */
+  activeCapsuleCount: number;
+}
+
+/** 胶囊下落模拟的步长（秒）：越小越准，代价是多几步乘法。 */
+const CAPSULE_SIM_STEP_SEC = 1 / 120;
+/** 胶囊预测的最长时间窗（秒）：超出就不参与决策（太远，接不接都无所谓）。 */
+const CAPSULE_HORIZON_SEC = 4;
+/** 接住一个奖励胶囊的收益（单位：多接住一颗球）。 */
+const CAPSULE_REWARD_WEIGHT = 2;
+/** 躲过一个惩罚胶囊的收益（单位：多接住一颗球）。 */
+const CAPSULE_PENALTY_WEIGHT = 2.4;
+/** 胶囊横向命中挡板时，挡板中心与胶囊中心的最大距离（px）。 */
+const CAPSULE_CATCH_REACH = DROP_HALF_SIZE;
+
+/** 一个下落中的胶囊（决策用的精简视图）。 */
+interface CapsuleSpot {
+  /** 胶囊横向位置（竖直下落，X 不变）。 */
+  x: number;
+  /** 到达挡板顶面的时刻（秒）。 */
+  arrival: number;
+}
+
+/**
+ * 预测胶囊到达挡板顶面的时刻（秒）。
+ *
+ * 胶囊竖直下落且带重力加速度，按固定步长做一次短程模拟
+ * （与 `predictContactX` 同一个思路：宁可多算几步，也不要算偏）。
+ *
+ * @returns 到达时刻；已经越过挡板或模拟超时返回 -1。
+ */
+export function predictCapsuleArrival(capsule: DropCapsule, paddleTop: number): number {
+  const targetY = paddleTop - DROP_HALF_SIZE;
+  if (capsule.y >= targetY) return -1;
+  let y = capsule.y;
+  let vy = capsule.vy;
+  let t = 0;
+  for (let i = 0; i < 600; i += 1) {
+    vy = Math.min(DROP_FALL_MAX_SPEED, vy + DROP_FALL_ACCEL * CAPSULE_SIM_STEP_SEC);
+    y += vy * CAPSULE_SIM_STEP_SEC;
+    t += CAPSULE_SIM_STEP_SEC;
+    if (y >= targetY) return t;
+  }
+  return -1;
+}
+
+/**
+ * 收集当前对决策有意义的胶囊：奖励（想接）与惩罚（想躲）。
+ *
+ * 只保留「能落到挡板高度、且落在时间窗内」的胶囊。
+ */
+function collectCapsuleSpots(
+  drops: DropCapsuleView | undefined,
+  paddleTop: number,
+): { rewards: CapsuleSpot[]; penalties: CapsuleSpot[] } {
+  const rewards: CapsuleSpot[] = [];
+  const penalties: CapsuleSpot[] = [];
+  if (!drops) return { rewards, penalties };
+  const count = Math.min(drops.activeCapsuleCount, drops.capsules.length);
+  for (let i = 0; i < count; i += 1) {
+    const capsule = drops.capsules[i];
+    if (!capsule || !capsule.active) continue;
+    const arrival = predictCapsuleArrival(capsule, paddleTop);
+    if (arrival < 0 || arrival > CAPSULE_HORIZON_SEC) continue;
+    const spot: CapsuleSpot = { x: capsule.x, arrival };
+    if (capsule.kind === 'PENALTY') penalties.push(spot);
+    else rewards.push(spot);
+  }
+  return { rewards, penalties };
+}
+
+/** 挡板中心与胶囊中心的距离是否在「能接住」的范围内。 */
+function coversCapsule(candidateX: number, capsuleX: number, halfWidth: number): boolean {
+  return Math.abs(candidateX - capsuleX) <= halfWidth + CAPSULE_CATCH_REACH;
+}
+
+/**
+ * 胶囊的「紧急度」：越近越值钱（0 秒落地 = 1，1 秒 = 0.5，2 秒 = 0.33）。
+ *
+ * 远处的胶囊不值得为了它丢一颗球，近处的才值得。
+ */
+function capsuleUrgency(arrival: number): number {
+  return 1 / (1 + Math.max(0, arrival));
+}
+
+/** 取某个持续类效果的当前层数（未生效为 0）。 */
+function effectStacks(snapshot: DropSnapshot | undefined, id: DropId): number {
+  if (!snapshot) return 0;
+  for (const effect of snapshot.effects) {
+    if (effect.id === id) return effect.stacks;
+  }
+  return 0;
+}
+
+/**
+ * 掉落道具生效时的**有效挡板跟随速度**（px/s）。
+ *
+ * 惩罚「打滑」按层数打折跟随速度；决策若仍按标称速度算「来不来得及」，
+ * 会误判成赶得到 —— 实际却赶不到，表现为机器人莫名漏接。
+ */
+export function effectivePaddleFollowSpeed(snapshot: DropSnapshot | undefined): number {
+  const stacks = effectStacks(snapshot, 'PADDLE_SLIPPERY');
+  if (stacks <= 0) return PADDLE_FOLLOW_SPEED;
+  const scale = Math.max(DROP_SLIPPERY_MIN, Math.pow(DROP_SLIPPERY_PER_STACK, stacks));
+  return PADDLE_FOLLOW_SPEED * scale;
+}
+
+/**
+ * 惩罚「反向控制」是否生效（挡板目标 X 会被内核镜像）。
+ *
+ * 机器人若不知道这件事，就会一直往反方向推挡板 —— 表现为「越救越偏」。
+ */
+export function isReverseControlActive(snapshot: DropSnapshot | undefined): boolean {
+  return effectStacks(snapshot, 'REVERSE_CONTROL') > 0;
+}
+
+/** 战区水平镜像（反向控制生效时用它补偿内核的镜像）。 */
+export function mirrorPaddleX(x: number): number {
+  return WALL_LEFT + WALL_RIGHT - x;
+}
+
 /** 挡板决策参数。 */
 export interface PaddleDecisionParams {
   /** 全部在场球（含静止与上升的球）。 */
@@ -254,6 +393,13 @@ export interface PaddleDecisionParams {
    * 多余球漏出底线后球群自然收缩到 1~2 颗，精度随之回来。
    */
   maxCatches?: number;
+  /**
+   * 局内掉落胶囊（缺省 = 本关没有掉落，决策行为与之前完全一致）。
+   *
+   * 开启后：**奖励胶囊会被主动去接**（候选落点 + 加分），
+   * **惩罚胶囊会被主动躲开**（加「刚好躲开」的候选落点 + 覆盖它的候选扣分）。
+   */
+  drops?: DropCapsuleView;
 }
 
 /**
@@ -291,12 +437,16 @@ export function choosePaddleTarget(params: PaddleDecisionParams): number {
     const t = gap > 0 ? gap / ball.vy : 0;
     arrivals.push({ t, contactX: predictContactX(ball, paddleTop), ballIndex: i });
   }
-  if (arrivals.length === 0) return paddleX;
   arrivals.sort((a, b) => a.t - b.t);
 
-  const candidates: Array<{ x: number; aimed: boolean }> = [];
+  // —— 局内掉落胶囊：奖励主动去接、惩罚主动躲开 ——
+  const { rewards, penalties } = collectCapsuleSpots(params.drops, paddleTop);
+  // 没有球要接、也没有奖励胶囊值得追 → 原地不动（与未开启掉落时完全一致）。
+  if (arrivals.length === 0 && rewards.length === 0) return paddleX;
+
+  const candidates: Array<{ x: number; aimed: boolean; dodge: boolean }> = [];
   for (const arrival of arrivals) {
-    candidates.push({ x: arrival.contactX, aimed: false });
+    candidates.push({ x: arrival.contactX, aimed: false, dodge: false });
     const ballTarget = targetsByBall?.[arrival.ballIndex] ?? target;
     if (ballTarget) {
       const desiredDeg =
@@ -305,8 +455,23 @@ export function choosePaddleTarget(params: PaddleDecisionParams): number {
       candidates.push({
         x: arrival.contactX - (clamped / maxDeflectDeg) * halfWidth,
         aimed: true,
+        dodge: false,
       });
     }
+  }
+  // 奖励胶囊：把它当成一个候选落点（只有「来得及赶到」才加）。
+  for (const spot of rewards) {
+    const reachable = Math.abs(spot.x - paddleX) <= followSpeed * spot.arrival + halfWidth;
+    if (!reachable) continue;
+    candidates.push({ x: spot.x, aimed: false, dodge: false });
+  }
+  // 惩罚胶囊：加两个「刚好躲开它」的候选落点（挡板边缘不再覆盖胶囊）。
+  for (const spot of penalties) {
+    const offset = halfWidth + CAPSULE_CATCH_REACH + 6;
+    const left = spot.x - offset;
+    const right = spot.x + offset;
+    if (left >= WALL_LEFT + halfWidth) candidates.push({ x: left, aimed: false, dodge: true });
+    if (right <= WALL_RIGHT - halfWidth) candidates.push({ x: right, aimed: false, dodge: true });
   }
 
   let bestX = paddleX;
@@ -328,7 +493,34 @@ export function choosePaddleTarget(params: PaddleDecisionParams): number {
         urgentMissed = true;
       }
     }
-    let score = catches + (candidate.aimed ? aimWeight : 0);
+    // 奖励胶囊：候选位置接得住它 → 加分（越近越值钱）。
+    let rewardScore = 0;
+    for (const spot of rewards) {
+      if (!coversCapsule(candidate.x, spot.x, halfWidth)) continue;
+      const reachable = Math.abs(spot.x - paddleX) <= followSpeed * spot.arrival + halfWidth;
+      if (!reachable) continue;
+      rewardScore += CAPSULE_REWARD_WEIGHT * capsuleUrgency(spot.arrival);
+    }
+    // 惩罚胶囊：候选位置会接住它 → 扣分（越近越该躲）。
+    let penaltyScore = 0;
+    for (const spot of penalties) {
+      if (!coversCapsule(candidate.x, spot.x, halfWidth)) continue;
+      penaltyScore += CAPSULE_PENALTY_WEIGHT * capsuleUrgency(spot.arrival);
+    }
+    // 瞄准收益：躲开惩罚的候选若仍能覆盖某颗球的落点，就照样能带着瞄准出球
+    // （否则它会因为「没有瞄准分」被压掉，白白放弃一次躲避机会）。
+    let aimBonus = 0;
+    if (candidate.aimed) {
+      aimBonus = aimWeight;
+    } else if (candidate.dodge && target) {
+      for (const arrival of arrivals) {
+        if (Math.abs(arrival.contactX - candidate.x) <= halfWidth) {
+          aimBonus = aimWeight;
+          break;
+        }
+      }
+    }
+    let score = catches + aimBonus + rewardScore - penaltyScore;
     if (urgentCaught) score += urgencyBonus;
     else if (urgentMissed) score -= urgencyBonus;
     if (score > fallbackScore) {

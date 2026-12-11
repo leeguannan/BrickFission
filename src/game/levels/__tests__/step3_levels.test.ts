@@ -82,13 +82,13 @@ test('Step 3 · getStep3Level 越界回退到第 0 关', () => {
   assert.equal(getStep3Level(99).id, STEP3_DEMO_LEVELS[0]!.id);
 });
 
-test('Step 3 · 演示关不进入 BUILTIN_LEVELS（不影响 V1 基线与关卡编号）', () => {
+test('Step 3 · 演示关不进入 BUILTIN_LEVELS（不影响关卡编号与回归基线）', () => {
   const builtinIds = new Set(BUILTIN_LEVELS.map((d) => d.id));
   for (const def of STEP3_DEMO_LEVELS) {
     assert.equal(builtinIds.has(def.id), false);
   }
-  assert.equal(BUILTIN_LEVEL_COUNT, 20);
+  assert.equal(BUILTIN_LEVEL_COUNT, 40);
   // 内置关卡 id 与顺序保持不变
   assert.equal(getBuiltinLevel(0).id, BUILTIN_LEVELS[0]!.id);
-  assert.equal(getBuiltinLevel(19).id, BUILTIN_LEVELS[19]!.id);
+  assert.equal(getBuiltinLevel(39).id, BUILTIN_LEVELS[39]!.id);
 });

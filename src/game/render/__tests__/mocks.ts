@@ -80,6 +80,9 @@ export class Mock2DCtx {
     this.counters.beginPath++;
   }
   closePath(): void {}
+  rect(..._args: number[]): void {}
+  clip(): void {}
+  ellipse(..._args: number[]): void {}
   moveTo(..._args: number[]): void {}
   lineTo(..._args: number[]): void {}
   fill(): void {

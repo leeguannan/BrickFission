@@ -13,3 +13,7 @@ test-results/
 playwright-report/
 blob-report/
 .playwright/
+# AI 自动游玩录制素材（体积大，不入库）
+recordings/
+# 目视校验截图（临时，不入库）
+.tmp-shots/

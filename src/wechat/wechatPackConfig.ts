@@ -96,3 +96,65 @@ export function collectGameJsonViolations(config: unknown): string[] {
 
   return violations;
 }
+
+/* ------------------------------------------------------------------ */
+/* 发布配置（AppID / 激励视频广告位）与发布守门                          */
+/* ------------------------------------------------------------------ */
+
+/** 开发者工具的游客占位 AppID（**不能用于提审发布**）。 */
+export const WECHAT_PLACEHOLDER_APPID = 'touristappid';
+
+/** 适配器里的占位激励视频广告位 ID（**不能用于提审发布**）。 */
+export const WECHAT_PLACEHOLDER_AD_UNIT_ID = 'adunit-brick-fission-rewarded';
+
+/**
+ * 打包期注入的激励视频广告位 ID。
+ *
+ * 由 `scripts/build-wechat.ts` 通过打包器的 `define` 注入；
+ * 未注入时（单测 / tsx 直接运行）`typeof` 判定为 `undefined`，函数返回 undefined，
+ * 适配器会退回自己的占位默认值 —— 行为与改动前一致。
+ */
+declare const __BF_WECHAT_AD_UNIT_ID__: string | undefined;
+
+/** 读取打包期注入的广告位 ID（未注入 / 空串时返回 undefined）。 */
+export function resolveRewardedAdUnitId(): string | undefined {
+  const id = typeof __BF_WECHAT_AD_UNIT_ID__ === 'string' ? __BF_WECHAT_AD_UNIT_ID__ : undefined;
+  return id !== undefined && id.length > 0 ? id : undefined;
+}
+
+/** 发布配置（供打包守门校验）。 */
+export interface WechatReleaseConfig {
+  /** 写进 `project.config.json` 的 AppID。 */
+  appid: string;
+  /** 注入产物的激励视频广告位 ID（未配置时为 undefined）。 */
+  rewardedAdUnitId: string | undefined;
+}
+
+/**
+ * 发布守门：提审前必须把占位符换成真实值。
+ *
+ * @returns 人类可读的失败原因列表；为空数组表示可以发布。
+ */
+export function collectReleaseViolations(config: WechatReleaseConfig): string[] {
+  const violations: string[] = [];
+
+  const appid = config.appid.trim();
+  if (appid.length === 0) {
+    violations.push('AppID 为空：请设置环境变量 `WECHAT_APPID`');
+  } else if (appid === WECHAT_PLACEHOLDER_APPID) {
+    violations.push(
+      `AppID 仍是游客占位 \`${WECHAT_PLACEHOLDER_APPID}\`：请设置环境变量 \`WECHAT_APPID\` 为真实小游戏 AppID`,
+    );
+  }
+
+  const adUnitId = config.rewardedAdUnitId?.trim() ?? '';
+  if (adUnitId.length === 0) {
+    violations.push('激励视频广告位 ID 为空：请设置环境变量 `WECHAT_REWARDED_AD_UNIT_ID`');
+  } else if (adUnitId === WECHAT_PLACEHOLDER_AD_UNIT_ID) {
+    violations.push(
+      `激励视频广告位 ID 仍是占位 \`${WECHAT_PLACEHOLDER_AD_UNIT_ID}\`：请在微信后台开通流量主后设置 \`WECHAT_REWARDED_AD_UNIT_ID\``,
+    );
+  }
+
+  return violations;
+}

@@ -39,8 +39,123 @@
             <button id="btn-shop" class="icon-btn" type="button" aria-label="皮肤商店">
               <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="5.6" r="3.2" fill="currentColor"/><rect x="2" y="11.4" width="16" height="5.2" rx="2.6" fill="currentColor"/></svg>
             </button>
-            <button id="btn-sound" class="icon-btn" type="button" aria-label="静音开关">♪</button>
+            <button id="btn-settings" class="icon-btn" type="button" aria-label="设置">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 2.4v2.3M10 15.3v2.3M2.4 10h2.3M15.3 10h2.3M4.6 4.6l1.6 1.6M13.8 13.8l1.6 1.6M15.4 4.6l-1.6 1.6M6.2 13.8l-1.6 1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            </button>
             <button id="btn-pause" class="icon-btn" type="button" aria-label="暂停">||</button>
+          </div>
+        </div>
+
+        <!-- 局内机制徽章（顶栏下方紧凑区；未开启的机制完全不显示、不占位） -->
+        <div id="mechanic-badges" class="ui-layer mechanic-badges" aria-label="本关机制"></div>
+
+        <!-- 局内道具效果徽章：当前生效的持续类掉落道具（名称 + 层数 + 剩余时间进度条） -->
+        <div id="drop-badges" class="ui-layer drop-badges" aria-label="当前生效的道具"></div>
+
+        <!-- 局内特效层（护网闪光 / 再生回血闪光；不拦截指针） -->
+        <div id="fx-layer" class="fx-layer" aria-hidden="true"></div>
+
+        <!-- 标题页（启动后先看到；引擎停在 READY_AIM，画布继续渲染，舞台若隐若现） -->
+        <div id="title-screen" class="title-screen">
+          <div class="title-scrim" aria-hidden="true"></div>
+          <div class="title-inner">
+            <span class="title-badge">BRICK FISSION</span>
+            <h1 id="title-main" class="title-main">碎砖大裂变</h1>
+            <p class="title-sub">一球裂变 · 碎尽星河</p>
+            <button id="btn-start" class="title-btn primary" type="button">
+              <span class="title-btn-label">开始游戏</span>
+              <span id="start-sub" class="title-btn-sub">第 01 关</span>
+            </button>
+            <div class="title-secondary">
+              <button id="btn-title-levels" class="title-btn ghost" type="button">选择关卡</button>
+              <button id="btn-title-shop" class="title-btn ghost" type="button">皮肤商店</button>
+            </div>
+          </div>
+          <div class="title-footer">
+            <span class="title-stat stars">
+              <span class="star-icon" aria-hidden="true">★</span>
+              <span id="title-stars">已获得 0 / 141</span>
+            </span>
+            <span class="title-stat coins">
+              <span class="coin-icon" aria-hidden="true"></span>
+              <span id="title-coins">0</span>
+            </span>
+            <button id="btn-title-settings" class="icon-btn" type="button" aria-label="设置">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 2.4v2.3M10 15.3v2.3M2.4 10h2.3M15.3 10h2.3M4.6 4.6l1.6 1.6M13.8 13.8l1.6 1.6M15.4 4.6l-1.6 1.6M6.2 13.8l-1.6 1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 设置面板（标题页 / 局内均可打开） -->
+        <div id="settings-panel" class="panel-mask" aria-label="设置">
+          <div class="panel-card">
+            <h2 class="panel-title">设置</h2>
+            <div class="setting-rows">
+              <div class="setting-row">
+                <span class="setting-label">音效</span>
+                <button id="toggle-sfx" class="switch" type="button" role="switch" aria-checked="true" aria-label="音效开关">
+                  <span class="switch-knob" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">音乐</span>
+                <button id="toggle-music" class="switch" type="button" role="switch" aria-checked="true" aria-label="音乐开关">
+                  <span class="switch-knob" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div class="setting-row">
+                <span class="setting-label">震动</span>
+                <button id="toggle-haptics" class="switch" type="button" role="switch" aria-checked="true" aria-label="震动开关">
+                  <span class="switch-knob" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+            <!-- 更多入口：隐私政策 / 帮助与反馈 / 重看引导 -->
+            <div class="setting-rows setting-links">
+              <button id="btn-settings-privacy" class="setting-link" type="button">
+                <span class="setting-label">隐私政策</span>
+                <span class="setting-arrow" aria-hidden="true">›</span>
+              </button>
+              <button id="btn-settings-help" class="setting-link" type="button">
+                <span class="setting-label">帮助与反馈</span>
+                <span class="setting-arrow" aria-hidden="true">›</span>
+              </button>
+              <button id="btn-settings-tutorial" class="setting-link" type="button">
+                <span class="setting-label">重看引导</span>
+                <span class="setting-arrow" aria-hidden="true">›</span>
+              </button>
+            </div>
+            <div class="panel-actions">
+              <button id="btn-settings-back" class="modal-btn primary" type="button">返回标题</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 选关面板：4 个章节页签（各 10 关）+ 试炼页签（3 个 Step 3 + 4 个裂变试炼）
+             页签文案由 src/game/levels/chapters.ts 的 LEVEL_TAB_LABELS 运行时注入，
+             HTML 里不写死第二份，避免与微信端章节划分脱节。 -->
+        <div id="level-panel" class="panel-mask" aria-label="选择关卡">
+          <div class="panel-card wide">
+            <h2 class="panel-title">选择关卡</h2>
+            <div class="level-tabs" role="tablist" aria-label="章节与试炼">
+              <button id="tab-chapter-1" class="level-tab active" type="button" role="tab" aria-selected="true"></button>
+              <button id="tab-chapter-2" class="level-tab" type="button" role="tab" aria-selected="false"></button>
+              <button id="tab-chapter-3" class="level-tab" type="button" role="tab" aria-selected="false"></button>
+              <button id="tab-chapter-4" class="level-tab" type="button" role="tab" aria-selected="false"></button>
+              <button id="tab-trial" class="level-tab" type="button" role="tab" aria-selected="false"></button>
+            </div>
+            <div class="level-chapter-head">
+              <span id="level-chapter-name" class="level-chapter-name">星尘初裂</span>
+              <span id="level-chapter-stars" class="level-chapter-stars">★ 0 / 30</span>
+            </div>
+            <div id="level-grid" class="level-grid"></div>
+            <div class="level-summary">
+              <span class="star-icon" aria-hidden="true">★</span>
+              <span id="level-star-summary">已获得星数 0 / 141</span>
+            </div>
+            <div class="panel-actions">
+              <button id="btn-level-close" class="modal-btn primary" type="button">返回标题</button>
+            </div>
           </div>
         </div>
 
@@ -62,24 +177,9 @@
         <!-- 街机连击脉冲（舞台中下侧，不挡砖阵与挡板） -->
         <div id="combo-pulse" class="ui-layer combo-pulse" aria-hidden="true"></div>
 
-        <!-- 左侧技能列：圆角立体街机按键 -->
-        <div id="skill-column" class="ui-layer">
-          <button id="btn-skill-blue" class="skill-btn blue" type="button" aria-label="蓝标连发">
-            <svg class="skill-icon" viewBox="0 0 32 32" aria-hidden="true">
-              <circle cx="8" cy="20" r="4.4" fill="#fff"/><circle cx="16" cy="10" r="4.4" fill="#fff"/><circle cx="24" cy="20" r="4.4" fill="#fff"/>
-            </svg>
-            <span class="skill-label">连发</span>
-            <span id="skill-blue-count" class="skill-count">0</span>
-          </button>
-          <button id="btn-skill-orange" class="skill-btn orange" type="button" aria-label="橙标分裂">
-            <svg class="skill-icon" viewBox="0 0 32 32" aria-hidden="true">
-              <circle cx="16" cy="23" r="4" fill="#fff"/>
-              <path d="M16 19 7 9M16 19V6M16 19l9-10" stroke="#fff" stroke-width="2.6" stroke-linecap="round" fill="none"/>
-              <circle cx="7" cy="8" r="3" fill="#fff"/><circle cx="16" cy="5.5" r="3" fill="#fff"/><circle cx="25" cy="8" r="3" fill="#fff"/>
-            </svg>
-            <span class="skill-label">分裂</span>
-            <span id="skill-orange-count" class="skill-count">0</span>
-          </button>
+        <!-- 新手引导提示条（非阻塞：位于砖阵与挡板之间的空白带，不挡操作） -->
+        <div id="tutorial-tip" class="tutorial-tip" role="status" aria-live="polite">
+          <span id="tutorial-tip-text"></span>
         </div>
 
         <!-- 底部控制行：选关 / 皮肤 -->
@@ -100,13 +200,30 @@
         <div id="modal-mask" class="modal-mask hidden">
           <div id="modal-card" class="modal-card">
             <h2 id="modal-title"></h2>
+            <div id="modal-stars" class="modal-stars hidden" aria-label="过关星级">
+              <span class="clear-star" data-star="1">★</span>
+              <span class="clear-star" data-star="2">★</span>
+              <span class="clear-star" data-star="3">★</span>
+            </div>
             <p id="modal-body"></p>
+            <div id="modal-detail" class="modal-detail hidden"></div>
             <div id="modal-actions" class="modal-actions"></div>
           </div>
         </div>
 
         <!-- 皮肤商店（docs/04 §3.1 商业化循环 ③） -->
         <div id="shop-panel" class="shop-panel hidden"></div>
+
+        <!-- 隐私政策 / 帮助与反馈弹窗（模态：遮罩挡住底层 HUD 点击，只有一个「关闭」按钮） -->
+        <div id="legal-mask" class="modal-mask legal-mask hidden" role="dialog" aria-modal="true" aria-labelledby="legal-title">
+          <div class="modal-card legal-card">
+            <h2 id="legal-title"></h2>
+            <div id="legal-body" class="legal-body"></div>
+            <div class="modal-actions">
+              <button id="btn-legal-close" class="modal-btn primary" type="button">关闭</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
     <script type="module" src="./src/app/main.ts"></script>

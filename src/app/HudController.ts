@@ -1,23 +1,23 @@
 /**
  * 《碎砖大裂变》(Brick Fission) — DOM HUD 控制器
  *
- * 集中管理顶部栏、技能列、底栏 select 与结算弹窗的全部 DOM 访问，
+ * 集中管理顶部栏、底栏 select 与结算弹窗的全部 DOM 访问，
  * `main.ts` 只面对语义方法。遵守 docs/04 红线：
  * 游戏 UI 禁止动态代码执行与字符串注入式 DOM 写入，弹窗按钮一律 createElement。
  */
 import { PADDLE_SKIN_IDS, SkinRegistry } from '../game/render/SkinRegistry.js';
 import { rogueBadgeFor } from '../game/render/rogueBadges.js';
+import { formatDuration } from './format.js';
+import { rollNumber } from './rollNumber.js';
 
 export interface HudCallbacks {
   onSpeedCycle(): void;
   onRestart(): void;
   onPauseToggle(): void;
-  onSoundToggle(): void;
-  onMultiLaunch(): void;
-  onTripleSplit(): void;
   onLevelChange(index: number): void;
   onSkinChange(skinId: string): void;
   onShopOpen(): void;
+  onSettingsOpen(): void;
 }
 
 export interface ModalAction {
@@ -25,6 +25,33 @@ export interface ModalAction {
   primary?: boolean;
   onClick(): void;
 }
+
+/**
+ * 结算明细（过关弹窗专用）。
+ *
+ * 星级逐颗弹入，用时 / 最佳 / 金币明细在星级之后展示。
+ */
+export interface ModalDetail {
+  /** 本局星级（0~3）。 */
+  stars: number;
+  /** 本局用时（秒）。 */
+  elapsedSec: number;
+  /** 结算后的最佳用时（秒）；无则 null。 */
+  bestTimeSec: number | null;
+  /** 是否刷新了最佳用时纪录。 */
+  newBestTime: boolean;
+  /** 金币明细：基础（通关底薪）+ 剩余奖励（剩余比例 / 首通 / 全清）+ 星级奖励 = 到账总额。 */
+  coinBreakdown: { base: number; remaining: number; star: number; total: number };
+  /** 可选的额外入口（如「生成挑战码」）；为 null 时不渲染。 */
+  extraLabel?: string | null;
+  /** 额外入口回调。 */
+  onExtra?: () => void;
+}
+
+/**
+ * 弹窗动作按钮数量上限（微信端 Canvas 弹窗同口径：≤ 3）。
+ */
+const MAX_MODAL_ACTIONS = 3;
 
 /** 皮肤商店条目（`docs/04` §3.1 商业化循环 ③）。 */
 export interface SkinShopEntry {
@@ -53,13 +80,10 @@ export interface SkinShopActions {
 export class HudController {
   private readonly btnSpeed: HTMLButtonElement;
   private readonly btnRestart: HTMLButtonElement;
-  private readonly btnSound: HTMLButtonElement;
   private readonly btnPause: HTMLButtonElement;
   /** 暂停标签上次写入值，用于跳过无变化的 DOM 写入。 */
   private lastPaused: boolean | null = null;
-  /** 脏值缓存：技能库存与金币数未变化时不触碰 DOM（每帧同步场景）。 */
-  private lastBlueCount: number | null = null;
-  private lastOrangeCount: number | null = null;
+  /** 脏值缓存：金币数未变化时不触碰 DOM（每帧同步场景）。 */
   private lastCoins: number | null = null;
   private readonly levelNo: HTMLElement;
   private readonly levelName: HTMLElement;
@@ -68,10 +92,6 @@ export class HudController {
   /** 连击脉冲：上一次写入的连击数与隐藏定时器。 */
   private lastCombo = 0;
   private comboTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly btnBlue: HTMLButtonElement;
-  private readonly btnOrange: HTMLButtonElement;
-  private readonly blueCount: HTMLElement;
-  private readonly orangeCount: HTMLElement;
   private readonly levelSelect: HTMLSelectElement;
   private readonly skinSelect: HTMLSelectElement;
   private readonly coinCount: HTMLElement;
@@ -80,6 +100,9 @@ export class HudController {
   private readonly modalTitle: HTMLElement;
   private readonly modalBody: HTMLElement;
   private readonly modalActions: HTMLElement;
+  private readonly modalStars: HTMLElement;
+  private readonly modalDetail: HTMLElement;
+  private readonly starEls: HTMLElement[];
   private readonly shopPanel: HTMLElement;
   /* Milestone 5 / Step 2：Fever 能量条 */
   private readonly feverBar: HTMLElement;
@@ -109,15 +132,10 @@ export class HudController {
 
     this.btnSpeed = $<HTMLButtonElement>('btn-speed');
     this.btnRestart = $<HTMLButtonElement>('btn-restart');
-    this.btnSound = $<HTMLButtonElement>('btn-sound');
     this.btnPause = $<HTMLButtonElement>('btn-pause');
     this.levelNo = $('level-no');
     this.levelName = $('level-name');
     this.comboPulse = $('combo-pulse');
-    this.btnBlue = $<HTMLButtonElement>('btn-skill-blue');
-    this.btnOrange = $<HTMLButtonElement>('btn-skill-orange');
-    this.blueCount = $('skill-blue-count');
-    this.orangeCount = $('skill-orange-count');
     this.levelSelect = $<HTMLSelectElement>('level-select');
     this.skinSelect = $<HTMLSelectElement>('skin-select');
     this.coinCount = $('coin-count');
@@ -126,6 +144,9 @@ export class HudController {
     this.modalTitle = $('modal-title');
     this.modalBody = $('modal-body');
     this.modalActions = $('modal-actions');
+    this.modalStars = $('modal-stars');
+    this.modalDetail = $('modal-detail');
+    this.starEls = Array.from(this.modalStars.querySelectorAll<HTMLElement>('.clear-star'));
     this.shopPanel = $('shop-panel');
     this.feverBar = $('fever-bar');
     this.feverFill = $('fever-fill');
@@ -140,9 +161,6 @@ export class HudController {
     this.btnSpeed.addEventListener('click', callbacks.onSpeedCycle);
     this.btnRestart.addEventListener('click', callbacks.onRestart);
     this.btnPause.addEventListener('click', callbacks.onPauseToggle);
-    this.btnSound.addEventListener('click', callbacks.onSoundToggle);
-    this.btnBlue.addEventListener('click', callbacks.onMultiLaunch);
-    this.btnOrange.addEventListener('click', callbacks.onTripleSplit);
     this.levelSelect.addEventListener('change', () => {
       callbacks.onLevelChange(this.levelSelect.selectedIndex);
     });
@@ -150,6 +168,7 @@ export class HudController {
       callbacks.onSkinChange(this.skinSelect.value);
     });
     this.btnShop.addEventListener('click', () => callbacks.onShopOpen());
+    document.getElementById('btn-settings')?.addEventListener('click', () => callbacks.onSettingsOpen());
   }
 
   /**
@@ -234,28 +253,143 @@ export class HudController {
     this.btnPause.textContent = paused ? '▶' : '||';
   }
 
-  setSoundLabel(muted: boolean): void {
-    this.btnSound.textContent = muted ? '♪̸' : '♪';
-  }
-
-  setSkillCounts(blue: number, orange: number): void {
-    // 每帧同步时避免重复写 DOM（数值未变则不触碰）。
-    if (this.lastBlueCount === blue && this.lastOrangeCount === orange) return;
-    this.lastBlueCount = blue;
-    this.lastOrangeCount = orange;
-    this.blueCount.textContent = String(blue);
-    this.orangeCount.textContent = String(orange);
-    // 库存为 0 时**不禁用**按钮：点击将进入「观看激励补给」流程（docs/04 §3.1 商业化循环 ②）。
-    this.btnBlue.classList.toggle('empty', blue <= 0);
-    this.btnOrange.classList.toggle('empty', orange <= 0);
-  }
-
   /** 金币数（`docs/04` §3.1：解锁皮肤与过关奖励使用）。 */
   setCoins(coins: number): void {
     const value = Math.max(0, Math.floor(coins));
     if (this.lastCoins === value) return;
     this.lastCoins = value;
-    this.coinCount.textContent = String(value);
+    rollNumber(this.coinCount, value);
+  }
+
+  /**
+   * 显示结算/提示弹窗。
+   *
+   * @param detail 过关结算明细（星级 / 用时 / 最佳 / 金币明细）；省略则不渲染明细区。
+   *
+   * 弹窗动作上限为 3（多出的动作会被丢弃），保证弹窗不会挤成按钮墙。
+   */
+  showModal(
+    title: string,
+    body: string,
+    actions: readonly ModalAction[],
+    detail?: ModalDetail,
+  ): void {
+    this.modalTitle.textContent = title;
+    this.modalBody.textContent = body;
+    this.modalBody.classList.toggle('hidden', body.length === 0);
+    this.modalActions.replaceChildren();
+    for (const action of actions.slice(0, MAX_MODAL_ACTIONS)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = action.primary ? 'modal-btn primary' : 'modal-btn';
+      btn.textContent = action.label;
+      btn.addEventListener('click', () => {
+        this.hideModal();
+        action.onClick();
+      });
+      this.modalActions.appendChild(btn);
+    }
+    this.renderStars(detail);
+    this.renderDetail(detail);
+    this.modalMask.classList.remove('hidden');
+  }
+
+  /**
+   * 渲染星级（逐颗弹入，间隔约 180ms；未达成星为暗玻璃）。
+   */
+  private renderStars(detail?: ModalDetail): void {
+    if (!detail) {
+      this.modalStars.classList.add('hidden');
+      return;
+    }
+    this.modalStars.classList.remove('hidden');
+    const stars = Math.max(0, Math.min(3, Math.round(detail.stars)));
+    this.starEls.forEach((el, i) => {
+      el.classList.remove('on', 'off', 'pop');
+      el.classList.add(i < stars ? 'on' : 'off');
+      el.style.animationDelay = `${i * 180}ms`;
+    });
+    // 强制重排后触发弹入动画（保证每次弹窗都重放）
+    void this.modalStars.offsetWidth;
+    this.starEls.forEach((el) => el.classList.add('pop'));
+  }
+
+  /** 渲染结算明细（用时 / 最佳 / 金币明细 + 可选额外入口）。 */
+  private renderDetail(detail?: ModalDetail): void {
+    if (!detail) {
+      this.modalDetail.classList.add('hidden');
+      this.modalDetail.replaceChildren();
+      return;
+    }
+    this.modalDetail.classList.remove('hidden');
+    this.modalDetail.replaceChildren();
+
+    const timeRow = document.createElement('div');
+    timeRow.className = 'detail-row';
+    timeRow.append(
+      this.detailKey('用时'),
+      this.detailValue(formatDuration(detail.elapsedSec)),
+    );
+    this.modalDetail.appendChild(timeRow);
+
+    const bestRow = document.createElement('div');
+    bestRow.className = 'detail-row';
+    const bestValue = this.detailValue(
+      detail.bestTimeSec !== null ? formatDuration(detail.bestTimeSec) : '--:--',
+    );
+    if (detail.newBestTime) {
+      const tag = document.createElement('em');
+      tag.className = 'record-tag';
+      tag.textContent = '新纪录！';
+      bestValue.appendChild(tag);
+    }
+    bestRow.append(this.detailKey('最佳'), bestValue);
+    this.modalDetail.appendChild(bestRow);
+
+    const coinRow = document.createElement('div');
+    coinRow.className = 'detail-row';
+    coinRow.append(
+      this.detailKey('金币'),
+      this.detailValue(
+        `+${detail.coinBreakdown.total} = 基础 ${detail.coinBreakdown.base} + 剩余奖励 ${detail.coinBreakdown.remaining} + 星级 ${detail.coinBreakdown.star}`,
+      ),
+    );
+    this.modalDetail.appendChild(coinRow);
+
+    if (detail.extraLabel) {
+      const extra = document.createElement('button');
+      extra.type = 'button';
+      extra.className = 'detail-link';
+      extra.id = 'modal-extra';
+      extra.textContent = detail.extraLabel;
+      extra.addEventListener('click', () => {
+        this.hideModal();
+        detail.onExtra?.();
+      });
+      this.modalDetail.appendChild(extra);
+    }
+  }
+
+  /** 明细行左列。 */
+  private detailKey(label: string): HTMLElement {
+    const el = document.createElement('span');
+    el.className = 'detail-key';
+    el.textContent = label;
+    return el;
+  }
+
+  /** 明细行右列。 */
+  private detailValue(text: string): HTMLElement {
+    const el = document.createElement('span');
+    el.className = 'detail-val';
+    el.textContent = text;
+    return el;
+  }
+
+  hideModal(): void {
+    this.modalMask.classList.add('hidden');
+    this.modalStars.classList.add('hidden');
+    this.modalDetail.classList.add('hidden');
   }
 
   /**
@@ -385,29 +519,6 @@ export class HudController {
   /** 三选一面板是否可见。 */
   get isRogueChoiceVisible(): boolean {
     return !this.roguePanel.classList.contains('hidden');
-  }
-
-  /** 显示结算/提示弹窗。 */
-  showModal(title: string, body: string, actions: readonly ModalAction[]): void {
-    this.modalTitle.textContent = title;
-    this.modalBody.textContent = body;
-    this.modalActions.replaceChildren();
-    for (const action of actions) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = action.primary ? 'modal-btn primary' : 'modal-btn';
-      btn.textContent = action.label;
-      btn.addEventListener('click', () => {
-        this.hideModal();
-        action.onClick();
-      });
-      this.modalActions.appendChild(btn);
-    }
-    this.modalMask.classList.remove('hidden');
-  }
-
-  hideModal(): void {
-    this.modalMask.classList.add('hidden');
   }
 
   get isModalVisible(): boolean {

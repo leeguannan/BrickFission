@@ -26,6 +26,7 @@ import {
   MIN_VERTICAL_RATIO_ENFORCED,
   PADDLE_CONTACT_GAP,
   PADDLE_MAX_DEFLECT_DEG,
+  SAFETY_NET_Y,
   SUBSTEP_DISPLACEMENT_RATIO,
   WALL_LEFT,
   WALL_RIGHT,
@@ -99,6 +100,26 @@ export interface PhysicsWorld {
   ): void;
   /** 挡板有效回弹回调（精准接球 / Fever 能量累计用）。 */
   onPaddleHit?(offsetRatio: number): void;
+  /**
+   * 球与挡板碰撞回调（裂变试炼 · 激光挡板充能）。
+   *
+   * 与 `PADDLE_HIT` 事件同一处触发：每次接球计数 +1。
+   * 未开启激光挡板时该回调为空实现，行为与改动前完全一致。
+   */
+  onPaddleCollision?(): void;
+  /**
+   * 球越过能量护网线（裂变试炼 · 能量护网）。
+   *
+   * @param ball 越过护网线的球（纵向速度向下）。
+   * @returns true 表示球已被护网弹回（调用方应跳过出界判定）。
+   */
+  onSafetyNetCross?(ball: Ball): boolean;
+  /**
+   * 护网此刻是否有充能（掉落道具「能量护网」也会临时给充能）。
+   *
+   * 未提供时物理层只看构造期的 `safetyNetEnabled`。
+   */
+  safetyNetActive?(): boolean;
 }
 
 /** 候选碰撞的复用对象（零 GC）。 */
@@ -122,6 +143,8 @@ export class PhysicsEngine {
   readonly balls: Ball[];
   /** 最大同屏物理球数。 */
   readonly maxBalls: number;
+  /** 是否开启能量护网（未开启时热路径只多一次布尔判断）。 */
+  readonly safetyNetEnabled: boolean;
 
   private readonly world: PhysicsWorld;
   private nextBallId = 1;
@@ -132,10 +155,14 @@ export class PhysicsEngine {
   /** 随机源（可注入，便于确定性测试）。 */
   private readonly rng: () => number;
 
-  constructor(world: PhysicsWorld, options?: { maxBalls?: number; rng?: () => number }) {
+  constructor(
+    world: PhysicsWorld,
+    options?: { maxBalls?: number; rng?: () => number; safetyNetEnabled?: boolean },
+  ) {
     this.world = world;
     this.maxBalls = Math.max(1, Math.min(options?.maxBalls ?? MAX_PHYSICAL_BALLS, MAX_PHYSICAL_BALLS));
     this.rng = options?.rng ?? Math.random;
+    this.safetyNetEnabled = options?.safetyNetEnabled === true;
 
     for (let i = 0; i < MAX_PHYSICAL_BALLS; i++) {
       this.candidates.push({
@@ -256,6 +283,20 @@ export class PhysicsEngine {
         this.collideWalls(ball);
         this.collideBricks(ball);
         this.collidePaddle(ball);
+
+        // 能量护网（裂变试炼 / 掉落道具「能量护网」）：球心越过护网线且向下时尝试接住。
+        // 关卡未开启且没有掉落充能时完全跳过（热路径只多一次布尔判断）。
+        if (
+          ball.vy > 0 &&
+          ball.y > SAFETY_NET_Y &&
+          (this.safetyNetEnabled || this.world.safetyNetActive?.() === true)
+        ) {
+          if (this.world.onSafetyNetCross?.(ball) === true) {
+            // 已被护网弹回：沿用现有的最小纵向比例规则，且**不触发掉球逻辑**。
+            this.applyMinimumVerticalComponent(ball);
+            continue;
+          }
+        }
 
         if (ball.y - ball.radius > DEATH_LINE_Y) {
           this.killBall(ball);
@@ -605,6 +646,8 @@ export class PhysicsEngine {
     ball.bouncesSinceBrick = 0;
 
     this.world.emit({ type: 'PADDLE_HIT', x: ball.x, y: top, offsetRatio: offset });
+    // 激光挡板充能（裂变试炼）：与 PADDLE_HIT 同一处计数。
+    this.world.onPaddleCollision?.();
     // 精准接球 / Fever 能量累计（Milestone 5 / Step 2）。
     // 这里的回弹一定是「向下击中挡板」的有效战斗回弹（上方已过滤 vy <= 0）。
     this.world.onPaddleHit?.(offset);

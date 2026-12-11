@@ -23,6 +23,7 @@ import { RLE_EMPTY_SYMBOL } from '../core/BrickGrid.js';
 import type {
   BrickCell,
   BrickRole,
+  DropRuntimeConfig,
   LevelMechanicsRuntime,
   LevelRuntimeConfig,
 } from '../core/types.js';
@@ -56,6 +57,17 @@ export interface LevelMechanicsConfig {
   rotationSize?: number; // 预留：旋转靶心区域边长（格，Step 3 已启用）
   bossMode?: boolean; // 预留：Boss 像素体（Step 3 已启用）
   roguePoolId?: string; // 预留：三选一词条池（Step 3 已启用）
+  // --- 裂变试炼（Step 4）机制 ---
+  laserEvery?: number; // 激光挡板：每累计接球 N 次发射一次双束激光
+  laserDamage?: number; // 激光挡板：单束伤害（缺省 1）
+  safetyNet?: number; // 能量护网：本关可挽救掉球的次数
+  regenSec?: number; // 再生护盾：受伤砖块 N 秒内未被再次击中则恢复 1 点血
+  /**
+   * 局内掉落道具配置（缺省 = 本关不掉落任何道具）。
+   *
+   * 数值非法时整段作废（见 `normalizeDropConfig`），保证「缺省 = 不掉落」。
+   */
+  drops?: DropRuntimeConfig;
 }
 
 /** 难度评级。 */
@@ -436,6 +448,38 @@ export function definitionFromCells(options: BuildDefinitionOptions): LevelDefin
 }
 
 /**
+ * 归一化关卡掉落配置：非法值一律作废（保持「缺省 = 本关不掉落」）。
+ *
+ * 规则：
+ *   - `chance` / `penaltyRatio` 必须是有限数，并夹到 0~1；
+ *   - `cooldownSec` 缺省时用内核默认值，缺省以外必须是 ≥ 0 的有限数；
+ *   - `maxIdleSec`（久未掉落保底）缺省时用内核默认值，缺省以外必须是
+ *     ≥ 0 的有限数（0 表示「不覆盖内核默认」，与内核的夹取口径一致）；
+ *   - 任何一项非法 → 整个配置作废（**不**开启掉落），避免半合法的配置
+ *     变成「概率为 NaN」「冷却为负」这类不可预期的行为。
+ *
+ * @returns 归一化后的配置；缺省或非法时返回 null。
+ */
+export function normalizeDropConfig(
+  config: DropRuntimeConfig | undefined,
+): DropRuntimeConfig | null {
+  if (!config) return null;
+  const { chance, penaltyRatio } = config;
+  if (!Number.isFinite(chance) || !Number.isFinite(penaltyRatio)) return null;
+  const cooldown = config.cooldownSec;
+  if (cooldown !== undefined && (!Number.isFinite(cooldown) || cooldown < 0)) return null;
+  const maxIdle = config.maxIdleSec;
+  if (maxIdle !== undefined && (!Number.isFinite(maxIdle) || maxIdle < 0)) return null;
+  const normalized: DropRuntimeConfig = {
+    chance: Math.min(1, Math.max(0, chance)),
+    penaltyRatio: Math.min(1, Math.max(0, penaltyRatio)),
+  };
+  if (cooldown !== undefined) normalized.cooldownSec = cooldown;
+  if (maxIdle !== undefined && maxIdle > 0) normalized.maxIdleSec = maxIdle;
+  return normalized;
+}
+
+/**
  * Definition → core 运行时配置。
  * 走 cells 路径（而非 rle+palette）以完整保留 BrickCell.dropTag，
  * 并把 docs/03 的 mechanics.initialSkills 映射为 core 的 SkillInventory 字段名。
@@ -472,6 +516,22 @@ export function toRuntimeConfig(def: LevelDefinitionConfigLike): LevelRuntimeCon
     if (typeof mechanics.defaultBallSpeed === 'number' && Number.isFinite(mechanics.defaultBallSpeed)) {
       runtime.defaultBallSpeed = mechanics.defaultBallSpeed;
     }
+    // 裂变试炼（Step 4）：激光挡板 / 能量护网 / 再生护盾。
+    if (typeof mechanics.laserEvery === 'number' && Number.isFinite(mechanics.laserEvery)) {
+      runtime.laserEvery = mechanics.laserEvery;
+    }
+    if (typeof mechanics.laserDamage === 'number' && Number.isFinite(mechanics.laserDamage)) {
+      runtime.laserDamage = mechanics.laserDamage;
+    }
+    if (typeof mechanics.safetyNet === 'number' && Number.isFinite(mechanics.safetyNet)) {
+      runtime.safetyNet = mechanics.safetyNet;
+    }
+    if (typeof mechanics.regenSec === 'number' && Number.isFinite(mechanics.regenSec)) {
+      runtime.regenSec = mechanics.regenSec;
+    }
+    // 局内掉落道具：数值非法时整段忽略（保持「缺省 = 本关不掉落」）。
+    const drops = normalizeDropConfig(mechanics.drops);
+    if (drops) runtime.drops = drops;
     if (Object.keys(runtime).length > 0) config.mechanics = runtime;
   }
   return config;

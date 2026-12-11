@@ -37,8 +37,8 @@ const VALID_STRATEGIES = new Set([
   'dense_gap',
 ]);
 
-test('每关打法表：恰好 20 项且全部是合法策略名', () => {
-  assert.equal(BUILTIN_LEVEL_STRATEGIES.length, 20);
+test('每关打法表：恰好 40 项且全部是合法策略名', () => {
+  assert.equal(BUILTIN_LEVEL_STRATEGIES.length, 40);
   for (const [i, plan] of BUILTIN_LEVEL_STRATEGIES.entries()) {
     assert.ok(
       VALID_STRATEGIES.has(plan.strategy),
@@ -50,8 +50,8 @@ test('每关打法表：恰好 20 项且全部是合法策略名', () => {
 
 test('每关打法表：越界或负数索引回退默认档', () => {
   assert.deepEqual(getBuiltinLevelStrategy(0), BUILTIN_LEVEL_STRATEGIES[0]);
-  assert.deepEqual(getBuiltinLevelStrategy(19), BUILTIN_LEVEL_STRATEGIES[19]);
-  assert.equal(getBuiltinLevelStrategy(20).strategy, 'deep');
+  assert.deepEqual(getBuiltinLevelStrategy(39), BUILTIN_LEVEL_STRATEGIES[39]);
+  assert.equal(getBuiltinLevelStrategy(40).strategy, 'deep');
   assert.equal(getBuiltinLevelStrategy(-1).strategy, 'deep');
   assert.equal(getBuiltinLevelStrategy(Number.NaN).strategy, 'deep');
 });

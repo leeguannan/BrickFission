@@ -10,15 +10,20 @@
  *   - `onShow / onHide / onAudioInterruptionBegin` → 前后台与音频打断。
  *
  * 然后直接驱动微信入口（`src/wechat/main.ts`）跑 300+ 帧，验证：
- *   启动发球 / 拖动控板 / 触发技能 / 点击 HUD 暂停·商店·结算复活 /
- *   切后台自动暂停并挂起音频，全程无异常。
+ *   启动发球 / 拖动控板 / 局内掉落道具（掉胶囊 → 接住生效 → HUD 徽章） /
+ *   点击 HUD 暂停·商店·结算复活 / 切后台自动暂停并挂起音频，全程无异常。
  */
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import { makeMockCanvas, type MockCanvas } from '../../game/render/__tests__/mocks.js';
 import {
   CAPSULE_CLEARANCE,
+  TUTORIAL_HINT_DURATION_SEC,
   buildHudRegions,
+  buildInfoRegions,
+  buildModalRegions,
+  buildSettingsRegions,
+  buildTitleRegions,
   computeContainViewport,
   hudActionRowTop,
   mapDeviceRectToLogical,
@@ -26,9 +31,13 @@ import {
 } from '../../game/platform/CanvasHitTester.js';
 import {
   WechatGameApp,
+  PRIVACY_POLICY_PARAGRAPHS,
+  SUPPORT_ARTICLE_PARAGRAPHS,
   type WechatTouchEvent,
 } from '../main.js';
 import { encodeBuiltinChallengeCode } from '../../game/levels/challengeCode.js';
+import { DROP_CATALOG } from '../../game/core/DropSystem.js';
+import type { BrickCell, LevelRuntimeConfig } from '../../game/core/types.js';
 import type { WechatApi, WechatLaunchQuery } from '../../game/platform/WechatAdapter.stub.js';
 import type { WechatTouchApi } from '../main.js';
 
@@ -205,7 +214,7 @@ interface FakeWx {
   storage: Map<string, unknown>;
   vibrateCount: number;
   /** 收到的分享消息（Milestone 8 / Step 4 挑战战绩分享）。 */
-  shared: Array<{ title: string; query?: string }>;
+  shared: Array<{ title: string; query?: string; imageUrl?: string }>;
   /** 触发一次「完整观看」的激励视频。 */
   completeRewardedAd(isEnded: boolean): void;
   /** 模拟切后台。 */
@@ -224,6 +233,8 @@ interface FakeWx {
   emitTouchCancel(): void;
   /** 宿主 `triggerGC` 被调用的次数。 */
   readonly gcCount: number;
+  /** 创建激励视频广告时用到的广告位 ID（按创建顺序）。 */
+  readonly adUnitIds: string[];
 }
 
 /** 伪宿主的可配置项（用于模拟不同机型）。 */
@@ -267,6 +278,26 @@ interface FakeWxOptions {
    * 用于验证老基础库下游戏仍能正常启动与运行（全部按「可缺失」容错）。
    */
   omitModernApis?: boolean;
+  /**
+   * 宿主**提供** `wx.openPrivacyContract`（基础库 2.32.3+）。
+   *
+   * 不传 → 宿主不提供该 API（老基础库 / 模拟器），游戏必须回退内置隐私文本弹窗。
+   */
+  privacyContract?: boolean;
+  /**
+   * 宿主**提供** `wx.openCustomerServiceConversation`（需在微信后台开通客服）。
+   *
+   * 不传 → 宿主不提供该 API，游戏必须回退内置「帮助与反馈」弹窗。
+   */
+  customerService?: boolean;
+  /**
+   * 宿主**提供** `wx.canvasToTempFilePath`（分享图导出）。
+   *
+   * 不传 → 宿主不支持导出，分享静默回退为「不带图分享」。
+   */
+  canvasExport?: boolean;
+  /** 预置的存档（写进本地存储的初始值）。 */
+  save?: unknown;
 }
 
 function createFakeWx(options: FakeWxOptions = {}): FakeWx {
@@ -275,9 +306,12 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
   const safeAreaTop = options.safeAreaTop ?? SAFE_AREA_TOP;
   const capsule = options.capsule === undefined ? DEFAULT_CAPSULE : options.capsule;
   const storage = new Map<string, unknown>();
+  if (options.save !== undefined) {
+    storage.set('brick_fission_save_v1', JSON.stringify(options.save));
+  }
   const canvases: MockCanvas[] = [];
   const audio = createFakeAudioContext();
-  const shared: Array<{ title: string; query?: string }> = [];
+  const shared: Array<{ title: string; query?: string; imageUrl?: string }> = [];
   const showCbs: ((res: { scene?: number; query?: WechatLaunchQuery }) => void)[] = [];
   const hideCbs: (() => void)[] = [];
   const interruptCbs: (() => void)[] = [];
@@ -291,6 +325,7 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
   let adIsEnded = true;
   let vibrateCount = 0;
   let gcCount = 0;
+  const adUnitIds: string[] = [];
 
   const ad = {
     load: () => Promise.resolve(),
@@ -336,7 +371,10 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
       return canvas;
     },
     createWebAudioContext: () => audio,
-    createRewardedVideoAd: () => ad,
+    createRewardedVideoAd: (opts: { adUnitId: string }) => {
+      adUnitIds.push(opts.adUnitId);
+      return ad;
+    },
     // 老基础库 / 模拟器不提供该 API 时，属性为 undefined（宿主调用方必须容错）。
     getMenuButtonBoundingClientRect: capsule
       ? () => ({
@@ -358,8 +396,8 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     vibrateShort: () => {
       vibrateCount += 1;
     },
-    shareAppMessage: (opts: { title: string; query?: string }) => {
-      shared.push({ title: opts.title, query: opts.query });
+    shareAppMessage: (opts: { title: string; query?: string; imageUrl?: string }) => {
+      shared.push({ title: opts.title, query: opts.query, imageUrl: opts.imageUrl });
     },
     onShow: (cb: (res: { scene?: number; query?: WechatLaunchQuery }) => void) => showCbs.push(cb),
     offShow: (cb: (res: { scene?: number; query?: WechatLaunchQuery }) => void) => {
@@ -400,6 +438,17 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
       : () => {
           gcCount += 1;
         },
+    // —— 隐私协议 / 客服会话 / 画布导出（均为「可缺失」宿主能力）——
+    openPrivacyContract: options.privacyContract
+      ? (opts: { success?(): void }) => opts.success?.()
+      : undefined,
+    openCustomerServiceConversation: options.customerService
+      ? (opts: { success?(): void }) => opts.success?.()
+      : undefined,
+    canvasToTempFilePath: options.canvasExport
+      ? (opts: { success?(res: { tempFilePath: string }): void }) =>
+          opts.success?.({ tempFilePath: 'wxfile://tmp/share.jpg' })
+      : undefined,
   } as unknown as WechatApi;
 
   if (options.launchQuery !== undefined) {
@@ -450,6 +499,9 @@ function createFakeWx(options: FakeWxOptions = {}): FakeWx {
     get gcCount(): number {
       return gcCount;
     },
+    get adUnitIds(): string[] {
+      return adUnitIds;
+    },
     completeRewardedAd(isEnded: boolean): void {
       adIsEnded = isEnded;
       for (const cb of adCloseCbs.slice()) cb({ isEnded });
@@ -492,6 +544,44 @@ function toClient(logicalX: number, logicalY: number): { x: number; y: number } 
 }
 
 /** HUD 命中区矩形中心（逻辑坐标）。 */
+/**
+ * 从标题页点「开始游戏」进入局内。
+ *
+ * 标题页上线后，App 启动停在标题页：战场触摸与局内 HUD 热区都要先进入游戏才生效。
+ */
+function enterGame(app: WechatGameApp): void {
+  const start = buildTitleRegions(app.currentLayout).find((r) => r.id === 'title.start');
+  assert.ok(start, '标题页缺少 title.start 热区');
+  const cx = start.x + start.width / 2;
+  const cy = start.y + start.height / 2;
+  // 挑战局冷启动等场景已经不在标题页：此时无需（也不能）再点开始游戏。
+  if (app.hitTest(cx, cy) !== 'title.start') return;
+  const client = toClient(cx, cy);
+  app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+  app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+}
+
+/** 弹窗第 `index` 个动作按钮的中心（与绘制层同源，避免写死坐标）。 */
+function modalActionCenter(
+  app: WechatGameApp,
+  index: number,
+  actions = 3,
+  result = false,
+): { x: number; y: number } {
+  const region = buildModalRegions(app.currentLayout, actions, result).find(
+    (r) => r.id === `modal.action.${index}`,
+  );
+  assert.ok(region, `弹窗缺少 modal.action.${index} 热区`);
+  return { x: region.x + region.width / 2, y: region.y + region.height / 2 };
+}
+
+/** 通关后先播庆祝动画再弹结算窗：推进帧直到弹窗出现。 */
+function stepUntilModal(app: WechatGameApp, maxFrames = 900): void {
+  for (let i = 0; i < maxFrames && app.currentModalTitle === ''; i += 1) {
+    app.stepFrame(1 / 60);
+  }
+}
+
 function hudCenter(app: WechatGameApp, id: string): { x: number; y: number } {
   const regions = buildHudRegions(app.currentLayout);
   const region = regions.find((r) => r.id === id);
@@ -505,7 +595,10 @@ async function flushAsync(): Promise<void> {
 }
 
 /** 造一个已启动的微信端应用（不自动驱动帧循环，由测试手动 stepFrame）。 */
-function createApp(options: FakeWxOptions = {}): { app: WechatGameApp; wx: FakeWx } {
+function createApp(
+  options: FakeWxOptions = {},
+  adUnitId?: string,
+): { app: WechatGameApp; wx: FakeWx } {
   const wx = createFakeWx(options);
   const app = new WechatGameApp({
     api: wx.api,
@@ -513,6 +606,7 @@ function createApp(options: FakeWxOptions = {}): { app: WechatGameApp; wx: FakeW
     raf: () => 0,
     caf: () => undefined,
     now: () => 0,
+    adUnitId,
   });
   return { app, wx };
 }
@@ -529,6 +623,70 @@ function clearAllBricks(app: WechatGameApp): void {
       grid.damage(col, row, 9999);
     }
   }
+}
+
+/**
+ * 构造一个开启「局内掉落道具」的关卡配置。
+ *
+ * 网格中央偏左的第 20 列放一列砖：胶囊从那里掉下来正好落在挡板范围内。
+ *
+ * @param penaltyRatio 惩罚胶囊比例（0 = 只掉奖励胶囊，1 = 只掉惩罚胶囊）。
+ */
+function dropLevelConfig(penaltyRatio = 0): LevelRuntimeConfig {
+  const cols = 42;
+  const rows = 38;
+  const cells: BrickCell[] = new Array<BrickCell>(cols * rows);
+  for (let i = 0; i < cells.length; i += 1) {
+    cells[i] = { role: 'EMPTY', hp: 0, maxHp: 0, colorIndex: 0 };
+  }
+  for (let row = 2; row < 6; row += 1) {
+    cells[row * cols + 20] = { role: 'NORMAL', hp: 1, maxHp: 1, colorIndex: 0 };
+  }
+  return {
+    id: 'wechat_drop_probe',
+    name: '掉落试炼',
+    cols,
+    rows,
+    cells,
+    mechanics: { drops: { chance: 1, penaltyRatio } },
+  };
+}
+
+/** 以逻辑坐标点一下（转屏幕坐标后派发触摸事件）。 */
+function tapLogical(app: WechatGameApp, x: number, y: number): void {
+  const client = toClient(x, y);
+  app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
+  app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
+}
+
+/** 发球（READY_AIM → PLAYING）。 */
+function launchBall(app: WechatGameApp): void {
+  tapLogical(app, 360, 600);
+}
+
+/** 推进若干帧直到条件成立（或到达上限）。 */
+function advanceUntil(app: WechatGameApp, ok: () => boolean, maxFrames = 1800): void {
+  for (let i = 0; i < maxFrames && !ok(); i += 1) app.stepFrame(1 / 60);
+}
+
+/** 推进指定秒数。 */
+function advanceSeconds(app: WechatGameApp, seconds: number): void {
+  const frames = Math.max(1, Math.round(seconds * 60));
+  for (let i = 0; i < frames; i += 1) app.stepFrame(1 / 60);
+}
+
+/** 设置面板里某个入口行（隐私政策 / 联系客服 / 重看引导）的中心。 */
+function settingsRowCenter(id: string): { x: number; y: number } {
+  const region = buildSettingsRegions().find((r) => r.id === id);
+  assert.ok(region, `设置面板缺少 ${id} 热区`);
+  return { x: region.x + region.width / 2, y: region.y + region.height / 2 };
+}
+
+/** 长文本弹窗「关闭」动作按钮的中心。 */
+function infoActionCenter(): { x: number; y: number } {
+  const region = buildInfoRegions(1).find((r) => r.id === 'info.action.0');
+  assert.ok(region, '长文本弹窗缺少 info.action.0 热区');
+  return { x: region.x + region.width / 2, y: region.y + region.height / 2 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -553,6 +711,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('战场拖动瞄准 + 松手发球', () => {
     const { app } = createApp();
+    enterGame(app);
     const start = toClient(360, 600);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
     const moved = toClient(480, 500);
@@ -565,6 +724,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('拖动控板：相对位移改变挡板目标位置', () => {
     const { app } = createApp();
+    enterGame(app);
     const start = toClient(300, 900);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
     const before = app.currentEngine.paddle.targetX;
@@ -577,25 +737,63 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     app.stop();
   });
 
-  it('点击底部蓝技能按钮触发多球发射（UI 点击被消费）', () => {
-    const { app } = createApp();
-    app.currentEngine.grantSkill('MULTI_LAUNCH', 3);
+  it('局内掉落道具：击碎砖块掉胶囊 → 接住后效果生效并震动，HUD 画出效果徽章', () => {
+    const { app, wx } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    assert.equal(app.currentScreen, 'game');
+    // 发球进入 PLAYING（掉落系统只在战斗阶段推进）。
     const start = toClient(360, 600);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
-    const before = app.currentEngine.activeBallCount;
+    assert.equal(app.currentEngine.currentPhase, 'PLAYING');
 
-    const center = hudCenter(app, 'hud.skill.multi');
-    const client = toClient(center.x, center.y);
-    assert.equal(app.hitTest(center.x, center.y), 'hud.skill.multi');
-    app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
-    app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
-    assert.ok(app.currentEngine.activeBallCount > before, '技能未生效');
+    // 击碎挡板正上方的砖 → 掉一个胶囊。
+    app.currentEngine.onBrickDestroyed(20, 2);
+    const drops = app.currentEngine.dropSnapshot;
+    assert.equal(drops.activeCapsuleCount, 1, '击碎砖块没有掉落胶囊');
+
+    // 把胶囊挪到挡板正上方 → 下一帧被接住（效果生效 + 轻震动）。
+    // 掉落是**按权重随机**的，约 30% 会抽到「瞬发」道具（无持续效果，徽章也不出现）。
+    // 这里固定成一个持续型奖励，让断言可复现。
+    const capsule = drops.capsules[0]!;
+    capsule.drop = 'PADDLE_WIDE';
+    capsule.y = 1060;
+    const vibrateBefore = wx.vibrateCount;
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentEngine.dropSnapshot.activeEffectCount, 1, '接住胶囊后没有效果生效');
+    assert.ok(wx.vibrateCount > vibrateBefore, '接住奖励没有震动反馈');
+
+    // HUD 在逻辑画布上画出效果徽章（名称来自道具目录）。
+    const logic = wx.canvases[1];
+    assert.ok(logic, '缺少逻辑画布');
+    const rewardNames = DROP_CATALOG.filter((d) => d.kind === 'REWARD').map((d) => d.name);
+    const texts = logic.ctx.textCalls.map((c) => c.text);
+    assert.ok(
+      texts.some((t) => rewardNames.includes(t)),
+      `HUD 没有画出效果徽章：${texts.join('|')}`,
+    );
+    app.stop();
+  });
+
+  it('局内掉落道具：漏接的胶囊不产生效果，HUD 也不画徽章', () => {
+    const { app } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    const start = toClient(360, 600);
+    app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
+    app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
+    app.currentEngine.onBrickDestroyed(20, 2);
+    // 胶囊直接挪到挡板之下 → 漏接（掉出底线）。
+    const capsule = app.currentEngine.dropSnapshot.capsules[0]!;
+    capsule.y = 1250;
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentEngine.dropSnapshot.activeEffectCount, 0, '漏接的胶囊不应产生效果');
+    assert.equal(app.currentEngine.dropSnapshot.activeCapsuleCount, 0);
     app.stop();
   });
 
   it('点击暂停按钮弹出暂停面板并暂停物理', () => {
     const { app } = createApp();
+    enterGame(app);
     // 先发球进入 PLAYING：READY_AIM 阶段本来就没有物理可暂停。
     const start = toClient(360, 600);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
@@ -625,6 +823,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('暂停面板可进入选关面板', () => {
     const { app } = createApp();
+    enterGame(app);
     const pause = hudCenter(app, 'hud.pause');
     const pauseClient = toClient(pause.x, pause.y);
     app.onTouchStart({ touches: [{ clientX: pauseClient.x, clientY: pauseClient.y }] });
@@ -646,6 +845,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('点击商店按钮打开皮肤商店（3 款皮肤）', () => {
     const { app } = createApp();
+    enterGame(app);
     const center = hudCenter(app, 'hud.shop');
     const client = toClient(center.x, center.y);
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
@@ -657,6 +857,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('商店行的试用 / 解锁按钮可命中', () => {
     const { app } = createApp();
+    enterGame(app);
     const center = hudCenter(app, 'hud.shop');
     const client = toClient(center.x, center.y);
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
@@ -671,6 +872,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('球全部出界后弹出复活面板，点击复活恢复游戏', async () => {
     const { app, wx } = createApp();
+    enterGame(app);
     const start = toClient(360, 600);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
@@ -702,6 +904,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('切后台自动暂停物理并挂起音频', () => {
     const { app, wx } = createApp();
+    enterGame(app);
     const start = toClient(360, 600);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
@@ -715,6 +918,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('音频被打断（来电）同样按切后台处理', () => {
     const { app, wx } = createApp();
+    enterGame(app);
     const start = toClient(360, 600);
     app.onTouchStart({ touches: [{ clientX: start.x, clientY: start.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: start.x, clientY: start.y }] });
@@ -724,13 +928,22 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     app.stop();
   });
 
-  it('Banner 可见时底部技能按钮上移，避开广告禁区', () => {
+  it('Banner 可见时 HUD 热区整体避开广告禁区', () => {
     const { app } = createApp();
-    const before = hudCenter(app, 'hud.skill.multi').y;
+    enterGame(app);
     app.setBannerVisible(true);
-    const after = hudCenter(app, 'hud.skill.multi').y;
-    assert.ok(after < before, `Banner 可见后按钮未上移（${before} → ${after}）`);
-    assert.ok(after + 44 <= 1280 - 100, '技能按钮落入 Banner 禁区');
+    // 常驻热区只剩顶栏四个按钮（技能键已移除），全部远离底部 Banner 禁区。
+    const regions = buildHudRegions(app.currentLayout);
+    assert.deepEqual(
+      regions.map((r) => r.id),
+      ['hud.pause', 'hud.speed', 'hud.shop', 'hud.settings'],
+    );
+    for (const region of regions) {
+      assert.ok(
+        region.y + region.height <= 1280 - 100,
+        `${region.id} 落入了 Banner 禁区`,
+      );
+    }
     app.stop();
   });
 
@@ -764,6 +977,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('载入 Step3 轻肉鸽演示关：击碎掉落砖后弹出三选一卡片', () => {
     const { app } = createApp();
+    enterGame(app);
     app.loadStep3Level(0); // step3_rogue
     const engine = app.currentEngine;
     assert.equal(engine.rogueEnabled, true);
@@ -804,6 +1018,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('点击三选一卡片后词条生效并恢复战斗', () => {
     const { app } = createApp();
+    enterGame(app);
     app.loadStep3Level(0);
     const engine = app.currentEngine;
     const start = toClient(360, 600);
@@ -931,12 +1146,11 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     const code = encodeBuiltinChallengeCode(0, 42.5);
     assert.ok(code);
     const { app, wx } = createApp({ launchQuery: `challenge=${code}` });
+    enterGame(app);
 
     // 关掉「好友挑战」提示弹窗（第 1 个动作 = 开始挑战）。
-    const layout = app.currentLayout;
-    const actionX = Math.round((layout.width - 428) / 2) + 214;
-    const actionY = 340 + 160 + 38;
-    let client = toClient(actionX, actionY);
+    let action = modalActionCenter(app, 0);
+    let client = toClient(action.x, action.y);
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
 
@@ -950,11 +1164,13 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     clearAllBricks(app);
     app.stepFrame(1 / 60);
     assert.equal(app.currentEngine.currentPhase, 'WON');
+    stepUntilModal(app);
     assert.equal(app.currentModalTitle, '挑战成功！');
 
     // 结算弹窗第 1 个动作 = 分享战绩。
-    assert.equal(app.hitTest(actionX, actionY), 'modal.action.0');
-    client = toClient(actionX, actionY);
+    action = modalActionCenter(app, 0, 3, true);
+    assert.equal(app.hitTest(action.x, action.y), 'modal.action.0');
+    client = toClient(action.x, action.y);
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
     await flushAsync();
@@ -1005,6 +1221,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('普通关通关后可「生成挑战码」，分享卡片带 challenge query', async () => {
     const { app, wx } = createApp();
+    enterGame(app);
 
     // 发球进入 PLAYING。
     const start = toClient(360, 600);
@@ -1015,14 +1232,13 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
     clearAllBricks(app);
     app.stepFrame(1 / 60);
     assert.equal(app.currentEngine.currentPhase, 'WON');
+    stepUntilModal(app);
     assert.equal(app.currentModalTitle, '通关！');
 
-    // 结算弹窗第 1 个动作 = 生成挑战码（普通关也能主动发起第一条挑战）。
-    const layout = app.currentLayout;
-    const actionX = Math.round((layout.width - 428) / 2) + 214;
-    const actionY = 340 + 160 + 38;
-    assert.equal(app.hitTest(actionX, actionY), 'modal.action.0');
-    const client = toClient(actionX, actionY);
+    // 普通局有下一关时的动作顺序：下一关 / 金币翻倍 / 生成挑战码 → 取第 3 个。
+    const action = modalActionCenter(app, 2, 3, true);
+    assert.equal(app.hitTest(action.x, action.y), 'modal.action.2');
+    const client = toClient(action.x, action.y);
     app.onTouchStart({ touches: [{ clientX: client.x, clientY: client.y }] });
     app.onTouchEnd({ changedTouches: [{ clientX: client.x, clientY: client.y }] });
     await flushAsync();
@@ -1040,6 +1256,7 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('暂停面板与选关面板都支持 Step 3 挑战关', () => {
     const { app } = createApp();
+    enterGame(app);
     app.loadStep3Level(1);
     assert.equal(app.currentEngine.levelId.includes('step3'), true);
 
@@ -1178,8 +1395,11 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
 
   it('静止帧跳过重绘与全屏 blit，画面变化后立即恢复绘制', () => {
     const { app } = createApp();
-    // 第一帧必然绘制。
-    app.stepFrame(1 / 60);
+    enterGame(app);
+    // 开场揭示动画（0.8s ≈ 48 帧）期间每帧都在画：先把它跑完再测静止跳帧。
+    for (let i = 0; i < 90; i += 1) {
+      app.stepFrame(1 / 60);
+    }
     const afterFirst = app.debugCounters.frameCount;
 
     // 静止态（READY_AIM 且无输入）连续 30 帧不应再绘制。
@@ -1202,6 +1422,338 @@ describe('微信小游戏运行时（无 DOM 宿主）', () => {
       app.debugCounters.frameCount > afterFirst,
       '画面变化后必须恢复绘制',
     );
+    app.stop();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 新手引导（4 步，非阻塞提示式）                                        */
+/* ------------------------------------------------------------------ */
+
+describe('微信端 · 新手引导', () => {
+  it('进入第 1 关自动开始：第 1 步复用 READY_AIM 的既有瞄准提示，发球后完成', () => {
+    const { app } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    // 第 1 步：直接复用既有瞄准提示（绘制层不叠第二层气泡）。
+    assert.equal(app.currentTutorialHint, '拖动瞄准，松手发球');
+
+    // 发球 → 离开瞄准阶段 → 第 1 步完成，提示条不再显示。
+    launchBall(app);
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentTutorialHint, '');
+    app.stop();
+  });
+
+  it('首次出现奖励胶囊时提示「接住青色或金色胶囊获得强化」', () => {
+    const { app } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    launchBall(app);
+    app.stepFrame(1 / 60);
+
+    app.currentEngine.onBrickDestroyed(20, 2);
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentTutorialHint, '接住青色或金色胶囊获得强化');
+    app.stop();
+  });
+
+  it('首次出现惩罚胶囊时提示「绯红或紫色胶囊要躲开」', () => {
+    const { app } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig(1));
+    launchBall(app);
+    app.stepFrame(1 / 60);
+
+    app.currentEngine.onBrickDestroyed(20, 2);
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentTutorialHint, '绯红或紫色胶囊要躲开');
+    app.stop();
+  });
+
+  it('提示到期后自动消失（玩家可无视提示继续游戏）', () => {
+    const { app } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    launchBall(app);
+    app.stepFrame(1 / 60);
+    app.currentEngine.onBrickDestroyed(20, 2);
+    // 把胶囊挪到挡板够不着的地方：这里只验证「提示到期消失」，不触发接住。
+    const capsule = app.currentEngine.dropSnapshot.capsules[0]!;
+    capsule.x = 30;
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentTutorialHint, '接住青色或金色胶囊获得强化');
+
+    // 暂停战斗：球不再击碎砖块，也就不会掉出新的胶囊来顶替这条提示。
+    const pause = hudCenter(app, 'hud.pause');
+    tapLogical(app, pause.x, pause.y);
+    assert.equal(app.currentEngine.currentPhase, 'PAUSED');
+
+    advanceSeconds(app, TUTORIAL_HINT_DURATION_SEC + 0.2);
+    assert.equal(app.currentTutorialHint, '', '提示到期后应自动消失');
+    app.stop();
+  });
+
+  it('同一时间最多一条提示（新里程碑不插队）', () => {
+    const { app } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    launchBall(app);
+    app.stepFrame(1 / 60);
+    app.currentEngine.onBrickDestroyed(20, 2);
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentTutorialHint, '接住青色或金色胶囊获得强化');
+
+    // 换一个「只掉惩罚胶囊」的关卡，再掉一个惩罚胶囊。
+    app.loadRuntimeLevel(dropLevelConfig(1));
+    launchBall(app);
+    app.currentEngine.onBrickDestroyed(20, 2);
+    app.stepFrame(1 / 60);
+    // 奖励提示还没到期 → 仍然只有这一条提示。
+    assert.equal(app.currentTutorialHint, '接住青色或金色胶囊获得强化');
+    app.stop();
+  });
+
+  it('首次接住任意胶囊 → 引导结束，tutorialDone 写回存档', () => {
+    const { app, wx } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    launchBall(app);
+    app.stepFrame(1 / 60);
+
+    // 掉一个奖励胶囊并立刻接住（位置直接挪到挡板正上方）。
+    app.currentEngine.onBrickDestroyed(20, 2);
+    const capsule = app.currentEngine.dropSnapshot.capsules[0]!;
+    capsule.drop = 'PADDLE_WIDE';
+    capsule.y = 1060;
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentEngine.dropSnapshot.activeEffectCount, 1, '胶囊应被接住');
+
+    // 引导结束 → 写回存档（下次进入第 1 关不再自动播放）。
+    const raw = wx.storage.get('brick_fission_save_v1');
+    assert.ok(typeof raw === 'string', '存档应已写入');
+    const saved = JSON.parse(raw) as { tutorialDone?: boolean };
+    assert.equal(saved.tutorialDone, true);
+
+    // 最后一步的提示在前面的提示播完后出现。
+    advanceUntil(app, () => app.currentTutorialHint === '效果有时限，同类可叠加');
+    assert.equal(app.currentTutorialHint, '效果有时限，同类可叠加');
+    app.stop();
+  });
+
+  it('存档已标记完成时不再自动播放引导', () => {
+    // 预置一份「已完成引导」的存档。
+    const { app } = createApp({
+      save: { tutorialDone: true, coins: 0, unlockedLevel: 1, bestTimesSec: {} },
+    });
+    app.loadRuntimeLevel(dropLevelConfig());
+    assert.equal(app.currentTutorialHint, '');
+    app.stop();
+  });
+
+  it('设置里的「重看引导」可重播（存档复位为未完成）', () => {
+    const { app, wx } = createApp();
+    app.loadRuntimeLevel(dropLevelConfig());
+    launchBall(app);
+    app.stepFrame(1 / 60);
+    // 先把引导标记成已完成。
+    app.currentEngine.onBrickDestroyed(20, 2);
+    const capsule = app.currentEngine.dropSnapshot.capsules[0]!;
+    capsule.drop = 'PADDLE_WIDE';
+    capsule.y = 1060;
+    app.stepFrame(1 / 60);
+    const done = JSON.parse(String(wx.storage.get('brick_fission_save_v1'))) as { tutorialDone?: boolean };
+    assert.equal(done.tutorialDone, true);
+
+    // 打开设置 → 点「重看引导」。
+    enterGame(app);
+    tapLogical(app, hudCenter(app, 'hud.settings').x, hudCenter(app, 'hud.settings').y);
+    assert.equal(app.currentSettingsVisible, true);
+    const row = settingsRowCenter('settings.tutorial');
+    tapLogical(app, row.x, row.y);
+    // 引导重新开始（提示条回到第 1 步），设置面板关闭。
+    assert.equal(app.currentSettingsVisible, false);
+    assert.equal(app.currentTutorialHint, '拖动瞄准，松手发球');
+    const reset = JSON.parse(String(wx.storage.get('brick_fission_save_v1'))) as { tutorialDone?: boolean };
+    assert.equal(reset.tutorialDone, false, '重看引导应把 tutorialDone 复位');
+    app.stop();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 隐私政策 / 联系客服（宿主能力可缺失，必须有内置回退）                  */
+/* ------------------------------------------------------------------ */
+
+describe('微信端 · 隐私政策与联系客服', () => {
+  it('宿主不支持隐私协议 API 时回退内置隐私文本弹窗', () => {
+    const { app } = createApp();
+    enterGame(app);
+    const settings = hudCenter(app, 'hud.settings');
+    tapLogical(app, settings.x, settings.y);
+    assert.equal(app.currentSettingsVisible, true);
+
+    const row = settingsRowCenter('settings.privacy');
+    tapLogical(app, row.x, row.y);
+    assert.equal(app.currentInfoTitle, '隐私政策');
+    // 弹窗只有一个「关闭」动作（docs/04 §11.2：动作按钮 ≤ 3）。
+    const action = infoActionCenter();
+    assert.equal(app.hitTest(action.x, action.y), 'info.action.0');
+    app.stop();
+  });
+
+  it('关闭内置隐私弹窗后回到设置面板', () => {
+    const { app } = createApp();
+    enterGame(app);
+    const settings = hudCenter(app, 'hud.settings');
+    tapLogical(app, settings.x, settings.y);
+    const row = settingsRowCenter('settings.privacy');
+    tapLogical(app, row.x, row.y);
+    assert.equal(app.currentInfoTitle, '隐私政策');
+
+    const action = infoActionCenter();
+    tapLogical(app, action.x, action.y);
+    assert.equal(app.currentInfoTitle, '');
+    assert.equal(app.currentSettingsVisible, true);
+    app.stop();
+  });
+
+  it('宿主支持隐私协议 API 时由宿主接管，不弹内置弹窗', () => {
+    const { app } = createApp({ privacyContract: true });
+    enterGame(app);
+    const settings = hudCenter(app, 'hud.settings');
+    tapLogical(app, settings.x, settings.y);
+    const row = settingsRowCenter('settings.privacy');
+    tapLogical(app, row.x, row.y);
+    assert.equal(app.currentInfoTitle, '', '宿主接管时不应再弹内置隐私弹窗');
+    app.stop();
+  });
+
+  it('宿主不支持客服 API 时回退内置「帮助与反馈」弹窗', () => {
+    const { app } = createApp();
+    enterGame(app);
+    const settings = hudCenter(app, 'hud.settings');
+    tapLogical(app, settings.x, settings.y);
+    const row = settingsRowCenter('settings.support');
+    tapLogical(app, row.x, row.y);
+    assert.equal(app.currentInfoTitle, '帮助与反馈');
+    app.stop();
+  });
+
+  it('宿主支持客服 API 时由宿主接管，不弹内置弹窗', () => {
+    const { app } = createApp({ customerService: true });
+    enterGame(app);
+    const settings = hudCenter(app, 'hud.settings');
+    tapLogical(app, settings.x, settings.y);
+    const row = settingsRowCenter('settings.support');
+    tapLogical(app, row.x, row.y);
+    assert.equal(app.currentInfoTitle, '');
+    app.stop();
+  });
+
+  it('隐私政策文本如实描述数据处理，且不编造公司名 / 邮箱 / 电话等联系方式', () => {
+    const text = PRIVACY_POLICY_PARAGRAPHS.join('\n');
+    // 3~4 段。
+    assert.ok(PRIVACY_POLICY_PARAGRAPHS.length >= 3);
+    assert.ok(PRIVACY_POLICY_PARAGRAPHS.length <= 4);
+    // 如实描述：不请求网络域名 / 没有后端 / 只写本地存档 / 不收集身份信息 / 唯一第三方是激励视频广告。
+    assert.ok(text.includes('不请求任何网络域名'));
+    assert.ok(text.includes('没有后端服务器'));
+    assert.ok(text.includes('wx.setStorageSync'));
+    assert.ok(text.includes('不收集姓名、电话号码'));
+    assert.ok(text.includes('激励视频广告'));
+    // 绝不编造联系方式。
+    assert.equal(/@/.test(text), false, '隐私政策里不应出现邮箱');
+    assert.equal(/\d{7,}/.test(text), false, '隐私政策里不应出现电话号码');
+    assert.equal(/客服电话|联系电话|客服热线/.test(text), false, '隐私政策里不应编造电话');
+    assert.equal(/有限公司|科技有限公司|工作室/.test(text), false, '隐私政策里不应编造公司名');
+  });
+
+  it('帮助与反馈文本包含常见问题，并说明客服功能需在微信后台开通', () => {
+    const text = SUPPORT_ARTICLE_PARAGRAPHS.join('\n');
+    assert.ok(SUPPORT_ARTICLE_PARAGRAPHS.length >= 3);
+    assert.ok(SUPPORT_ARTICLE_PARAGRAPHS.length <= 4);
+    assert.ok(text.includes('常见问题'));
+    assert.ok(text.includes('后台开通'));
+    // 绝不编造联系方式。
+    assert.equal(/@/.test(text), false, '帮助文本里不应出现邮箱');
+    assert.equal(/\d{7,}/.test(text), false, '帮助文本里不应出现电话号码');
+    assert.equal(/有限公司|科技有限公司|工作室/.test(text), false, '帮助文本里不应编造公司名');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 分享图（宿主不支持时静默回退为不带图分享）                            */
+/* ------------------------------------------------------------------ */
+
+describe('微信端 · 分享图', () => {
+  it('宿主不支持画布导出时，分享不带图且不报错', async () => {
+    const { app, wx } = createApp();
+    enterGame(app);
+    launchBall(app);
+    clearAllBricks(app);
+    app.stepFrame(1 / 60);
+    stepUntilModal(app);
+    assert.equal(app.currentModalTitle, '通关！');
+
+    const action = modalActionCenter(app, 2, 3, true);
+    tapLogical(app, action.x, action.y);
+    await flushAsync();
+
+    assert.equal(wx.shared.length, 1, '分享必须照常发生');
+    assert.equal(wx.shared[0]?.imageUrl, undefined, '没有分享图时不应带 imageUrl');
+    assert.equal(app.currentModalTitle, '战绩已生成');
+    app.stop();
+  });
+
+  it('宿主支持画布导出时，分享带上预生成的临时文件路径', async () => {
+    const { app, wx } = createApp({ canvasExport: true });
+    enterGame(app);
+    launchBall(app);
+    clearAllBricks(app);
+    app.stepFrame(1 / 60);
+    stepUntilModal(app);
+    assert.equal(app.currentModalTitle, '通关！');
+
+    // 分享图在结算窗弹出时预生成（分享是同步接口），导出本身是异步的。
+    await flushAsync();
+    assert.equal(app.currentShareImagePath, 'wxfile://tmp/share.jpg');
+
+    const action = modalActionCenter(app, 2, 3, true);
+    tapLogical(app, action.x, action.y);
+    await flushAsync();
+
+    assert.equal(wx.shared.length, 1);
+    assert.equal(wx.shared[0]?.imageUrl, 'wxfile://tmp/share.jpg');
+    app.stop();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 激励视频广告位注入（打包期注入 / 显式传入 / 占位默认值）              */
+/* ------------------------------------------------------------------ */
+
+describe('微信端 · 激励视频广告位注入', () => {
+  /** 把球送出底线 → 复活弹窗 → 点复活 → 触发创建激励视频广告。 */
+  async function triggerRewardedAd(app: WechatGameApp): Promise<void> {
+    enterGame(app);
+    launchBall(app);
+    const ball = app.currentEngine.physics.balls.find((b) => b.active);
+    assert.ok(ball, '场上应有球');
+    ball.y = 1250;
+    ball.vy = 900;
+    ball.vx = 0;
+    app.stepFrame(1 / 60);
+    assert.equal(app.currentModalTitle, '球全部出界');
+    const action = modalActionCenter(app, 0);
+    tapLogical(app, action.x, action.y);
+    await flushAsync();
+  }
+
+  it('显式传入的广告位优先', async () => {
+    const { app, wx } = createApp({}, 'adunit-explicit-0001');
+    await triggerRewardedAd(app);
+    assert.deepEqual(wx.adUnitIds, ['adunit-explicit-0001']);
+    app.stop();
+  });
+
+  it('未注入时退回适配器自身的占位默认值（单测环境没有打包期 define）', async () => {
+    const { app, wx } = createApp();
+    await triggerRewardedAd(app);
+    assert.deepEqual(wx.adUnitIds, ['adunit-brick-fission-rewarded']);
     app.stop();
   });
 });

@@ -8,12 +8,15 @@
  */
 import {
   FIXED_DT,
+  PADDLE_Y,
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from '../game/core/constants.js';
 import { GameEngine } from '../game/core/GameEngine.js';
 import type { GameEvent, RogueBuffId } from '../game/core/types.js';
 import { findRogueBuff } from '../game/core/RogueSystem.js';
+import { RING_COLOR_CYAN, RING_COLOR_GOLD, RING_COLOR_ROSE } from '../game/render/RingEffectPool.js';
+import { HINT_FEVER, HINT_PRECISE } from '../game/render/HintPool.js';
 import { WebAudioEngine } from '../game/audio/WebAudioEngine.js';
 import type { IAudioEngine } from '../game/audio/IAudioEngine.js';
 import {
@@ -27,22 +30,29 @@ import type {
   GameSnapshot,
   RenderContextData,
 } from '../game/render/IRenderer.js';
+import { AutoplayDirector } from './Autoplay.js';
+import {
+  DEFAULT_BUILTIN_LEVEL_STRATEGY,
+  getBuiltinLevelStrategy,
+} from '../game/levels/builtinLevelStrategies.js';
 import { WebAdapter } from '../game/platform/WebAdapter.js';
 import type { PlayerSaveData } from '../game/platform/IPlatformAdapter.js';
 import {
+  CLEAR_BASE_COINS,
   SKIN_CATALOG,
   canAffordSkin,
   canTrialSkin,
-  consumeSkillCredit,
   findSkin,
-  grantClearReward,
   isSkinUnlocked,
-  recordBestTime,
+  settleClear,
+  starsOf,
   unlockNextLevel,
   unlockSkin,
 } from '../game/platform/Progression.js';
+import type { ClearSettlement } from '../game/platform/Progression.js';
 import type { LevelRuntimeConfig } from '../game/core/types.js';
-import { REVIVE_BALL_COUNT, SKILL_REFILL_COUNT, BANNER_RESERVED_HEIGHT } from '../game/core/constants.js';
+import type { DropRuntimeConfig } from '../game/core/types.js';
+import { REVIVE_BALL_COUNT, BANNER_RESERVED_HEIGHT } from '../game/core/constants.js';
 import { computeBannerLayout, computeSafeAreaPadding } from '../game/core/Layout.js';
 import type { SystemMetrics } from '../game/platform/IPlatformAdapter.js';
 import {
@@ -55,6 +65,18 @@ import {
   STEP3_DEMO_LEVELS,
   getStep3RuntimeConfig,
 } from '../game/levels/step3Levels.js';
+import {
+  CHAPTER_COUNT,
+  LEVELS_PER_CHAPTER,
+  TRIAL_TAB_INDEX,
+  chapterOfLevelIndex,
+  chapterStartIndex,
+} from '../game/levels/chapters.js';
+import {
+  STEP4_TRIAL_LEVEL_COUNT,
+  STEP4_TRIAL_LEVELS,
+  getStep4RuntimeConfig,
+} from '../game/levels/step4Levels.js';
 import {
   buildChallengeLink,
   buildShareCode,
@@ -72,6 +94,15 @@ import { HudController } from './HudController.js';
 import type { ModalAction } from './HudController.js';
 import { InputController } from './InputController.js';
 import { installE2EProbe } from './e2eProbe.js';
+import { TitleScreen } from './TitleScreen.js';
+import { SettingsPanel } from './SettingsPanel.js';
+import { LevelSelectPanel } from './LevelSelectPanel.js';
+import type { LevelSelectEntry } from './LevelSelectPanel.js';
+import { MechanicBadges } from './MechanicBadges.js';
+import type { MechanicBadgeState } from './MechanicBadges.js';
+import { DropBadges } from './DropBadges.js';
+import { TutorialGuide } from './TutorialGuide.js';
+import { LegalPanel } from './LegalPanel.js';
 
 const SKIN_LABELS: Readonly<Record<string, string>> = {
   [PADDLE_SKIN_CAPSULE_BLUE]: '经典蓝胶囊',
@@ -83,6 +114,15 @@ const SKIN_LABELS: Readonly<Record<string, string>> = {
 const MAX_FRAME_DT = 1 / 20;
 /** 击碎单砖的粒子数（docs/02 §2.2：2~3 粒）。 */
 const PARTICLE_COUNTS = [2, 3] as const;
+/** 全局关卡总数：40 内置 + 3 Step 3 + 4 裂变试炼 = 47。 */
+const TOTAL_LEVEL_COUNT = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT + STEP4_TRIAL_LEVEL_COUNT;
+/** 星数上限：47 关 × 3 星 = 141。 */
+const TOTAL_STARS = TOTAL_LEVEL_COUNT * 3;
+/** 裂变试炼关起始序号（40~42 为 Step 3 演示关）。 */
+const TRIAL_LEVEL_START = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+
+/** 屏幕状态机：标题页 / 局内。 */
+type Screen = 'title' | 'game';
 
 class GameApp {
   private readonly adapter = new WebAdapter();
@@ -91,21 +131,32 @@ class GameApp {
   private readonly hud: HudController;
   private readonly input: InputController;
   private readonly save: PlayerSaveData;
+  private readonly title: TitleScreen;
+  private readonly settings: SettingsPanel;
+  private readonly levelPanel: LevelSelectPanel;
+  private readonly badges: MechanicBadges;
+  private readonly dropBadges: DropBadges;
+  /** 新手引导提示条（非阻塞；引导进度由内核事件驱动）。 */
+  private readonly tutorial: TutorialGuide;
+  /** 隐私政策 / 帮助与反馈弹窗。 */
+  private readonly legal: LegalPanel;
 
   private engine: GameEngine;
   private levelIndex = 0;
   private muted = false;
   private rafId = 0;
+  /** 自动游玩导演（仅 `?autoplay=1` 时创建）。 */
+  private autoplay: AutoplayDirector | null = null;
+  /** 逐帧录制模式（`?capture=1`）：不跑 rAF，由外部脚本逐帧推进。 */
+  private captureMode = false;
   private lastFrameAt = 0;
   private resultShown = false;
+  /** 当前屏幕（标题页 / 局内）。 */
+  private screen: Screen = 'title';
   /** 是否正在试玩 Studio 自定义关（切内置关时清除）。 */
   private playingCustom = false;
   /** 激励广告免费试用的皮肤 ID（仅本局有效，不写入存档）。 */
   private trialSkinId: string | null = null;
-  /** 本关初始技能配额（每关重置，不写盘；来源为关卡配置）。 */
-  private levelQuota = { multi: 0, triple: 0 };
-  /** 全局额外技能库存（广告/购买获得，写盘；跨关保留且可被真实扣减）。 */
-  private extraStock = { multi: 0, triple: 0 };
   /** 当前试玩的 Studio 自定义关卡运行时配置（重开时复用）。 */
   private customConfig: LevelRuntimeConfig | null = null;
   /** Milestone 8 / Step 4：当前挑战会话（由分享码还原的好友挑战局）。 */
@@ -114,6 +165,26 @@ class GameApp {
   private challengeOutcome: ChallengeOutcome | null = null;
   /** 最近一次通关用时（翻倍后重显结算窗时复用）。 */
   private winElapsedSec = 0;
+  /** 最近一次过关结算（星级 / 金币明细；翻倍后重显结算窗时复用）。 */
+  private settlement: ClearSettlement | null = null;
+  /** 最近一次结算的金币拆分（基础 / 剩余奖励 / 星级）。 */
+  private settlementBreakdown = { base: CLEAR_BASE_COINS, remaining: 0, star: 0 };
+  /** 当前关卡的机制配置（决定局内机制徽章显示哪些机制）。 */
+  private currentMechanics: LevelRuntimeConfig['mechanics'] | null = null;
+  /**
+   * 掉落系统调试覆写（`?drops=1`）。
+   *
+   * 关卡是否开启局内掉落由关卡配置 `mechanics.drops` 决定；
+   * 该参数用于本地试玩 / E2E 在不改关卡数据的前提下强制开启掉落。
+   */
+  private dropOverride: DropRuntimeConfig | null = null;
+  /** 机制徽章的脏值缓存（数值不变则不写 DOM、不分配）。 */
+  private lastBadgeMechanics: LevelRuntimeConfig['mechanics'] | null = null;
+  private lastLaserCharge = -1;
+  private lastLaserEvery = -1;
+  private lastNetCharges = -1;
+  private lastNetMax = -1;
+  private lastRegenSec = -1;
   private readonly studio: StudioController;
 
   /** 跨帧复用的脏砖缓冲（避免每帧分配，零 GC 红线在外壳层同样遵守）。 */
@@ -124,6 +195,8 @@ class GameApp {
   constructor() {
     this.save = this.adapter.loadSaveData();
     this.muted = this.save.muted;
+    // 掉落调试覆写必须在建引擎**之前**读取（引擎构造时即决定掉落是否开启）。
+    this.readDropOverride();
 
     this.canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
     this.engine = this.createEngine(getBuiltinRuntimeConfig(0));
@@ -142,13 +215,40 @@ class GameApp {
       onSpeedCycle: () => this.cycleSpeed(),
       onRestart: () => this.restartLevel(),
       onPauseToggle: () => this.togglePause(),
-      onSoundToggle: () => this.toggleMuted(),
-      onMultiLaunch: () => this.useMultiLaunch(),
-      onTripleSplit: () => this.useTripleSplit(),
       onLevelChange: (i) => this.switchLevel(i),
       onSkinChange: (id) => this.switchSkin(id),
       onShopOpen: () => this.openShop(),
+      onSettingsOpen: () => this.openSettings('game'),
     });
+
+    this.title = new TitleScreen({
+      onStart: () => this.startGame(),
+      onOpenLevels: () => this.openLevelPanel(),
+      onOpenShop: () => this.openShop(),
+      onOpenSettings: () => this.openSettings('title'),
+    });
+
+    this.settings = new SettingsPanel({
+      onToggleSfx: (next) => this.setMuted(next),
+      onToggleMusic: (next) => this.setMusicMuted(next),
+      onToggleHaptics: (next) => this.setHaptics(next),
+      onOpenPrivacy: () => this.openLegal('privacy'),
+      onOpenHelp: () => this.openLegal('help'),
+      onReplayTutorial: () => this.replayTutorial(),
+      onBack: () => this.closeSettings(),
+    });
+
+    this.levelPanel = new LevelSelectPanel({
+      onSelect: (index) => this.selectLevel(index),
+      onClose: () => undefined,
+    });
+
+    this.badges = new MechanicBadges();
+    this.dropBadges = new DropBadges();
+    this.tutorial = new TutorialGuide({
+      onComplete: () => this.completeTutorial(),
+    });
+    this.legal = new LegalPanel();
 
     this.input = new InputController(this.canvas, {
       onPaddleDelta: (dx) => this.handlePaddleDelta(dx),
@@ -174,9 +274,16 @@ class GameApp {
     this.hud.setLevelNo(1);
     this.hud.setLevelName(this.currentLevelLabel());
     this.hud.setSpeedLabel(1);
-    this.hud.setSoundLabel(this.muted);
     this.hud.setCoins(this.save.coins);
     this.audio.setMuted(this.muted);
+    // 背景音乐独立静音（存档字段 musicMuted，与音效开关分离）。
+    this.audio.setMusicMuted(this.save.musicMuted);
+
+    // 标题页：引擎停在 READY_AIM，画布继续渲染，标题层叠在上面。
+    this.screen = 'title';
+    this.title.show();
+    this.refreshTitleStats();
+    this.refreshBadges();
 
     // Milestone 8 / Step 4：启动参数 `?challenge=<分享码>` → 直接进入好友挑战局。
     this.applyLaunchChallenge();
@@ -195,12 +302,93 @@ class GameApp {
     });
     this.adapter.onBannerVisibilityChange((visible) => this.applyBannerLayout(visible));
 
-    this.lastFrameAt = performance.now();
-    this.rafId = requestAnimationFrame(this.frame);
-
     this.installTestProbe();
 
+    // 自动游玩 / 逐帧录制（仅 URL 显式开启；正常访问行为完全不变）。
+    this.setupAutoplay();
+
+    this.lastFrameAt = performance.now();
+    if (!this.captureMode) this.rafId = requestAnimationFrame(this.frame);
+
     window.addEventListener('pagehide', this.dispose, { once: true });
+  }
+
+  /**
+   * 自动游玩与逐帧录制的启动（`?autoplay=1&level=0&seed=1&human=0.6&badge=1`）。
+   *
+   * - `autoplay=1`：跳过标题页，由 {@link AutoplayDirector} 驱动真实输入路径；
+   * - `capture=1`：不启动 rAF，由外部脚本通过 `window.__BF_CAPTURE__.step(dt)` 逐帧推进，
+   *   保证录出来的视频帧帧精确、不受机器性能影响。
+   */
+  private setupAutoplay(): void {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autoplay') !== '1') return;
+    this.captureMode = params.get('capture') === '1';
+
+    const level = Math.max(0, Number(params.get('level') ?? 0) || 0);
+    const seed = Number(params.get('seed') ?? 1) || 1;
+    const human = Number(params.get('human') ?? 0.6);
+    const useSkills = params.get('skills') !== '0';
+    const badge = params.get('badge') !== '0';
+    // 演示加成：`assist=连发,分裂` 额外发放技能库存（默认不加成）。
+    const assist = (params.get('assist') ?? '').split(',').map((v) => Number(v) || 0);
+    // 球群规模：默认按关卡推荐打法，录屏时可用 `balls=N` 压低（球少更像人、清得也快）。
+    const strat =
+      level < BUILTIN_LEVEL_COUNT ? getBuiltinLevelStrategy(level) : DEFAULT_BUILTIN_LEVEL_STRATEGY;
+    const balls = Number(params.get('balls') ?? strat.minGroupBalls ?? 8);
+
+    this.switchLevel(level);
+    this.screen = 'game';
+    this.title.hide();
+    this.autoplay = new AutoplayDirector(
+      {
+        engine: () => this.engine,
+        aim: (x, y) => this.handleAimPoint(x, y),
+        paddleDelta: (dx) => this.handlePaddleDelta(dx),
+        release: () => this.handleRelease(),
+        // 连发 / 分裂不再是 UI 技能：这里只保留引擎直调用（演示 / 录制用），
+        // 主界面没有任何入口，也没有库存与广告补给。
+        useMulti: () => {
+          this.engine.useMultiLaunch();
+        },
+        useTriple: () => {
+          this.engine.useTripleSplit();
+        },
+        revive: () => this.reviveWithoutAd(),
+        grantSkills: (multi, triple) => {
+          if (multi > 0) this.engine.grantSkill('MULTI_LAUNCH', multi);
+          if (triple > 0) this.engine.grantSkill('TRIPLE_SPLIT', triple);
+        },
+      },
+      {
+        seed,
+        human,
+        badge,
+        useSkills,
+        strategy: strat.strategy,
+        aimWeight: strat.aimWeight ?? 1.2,
+        minGroupBalls: Number.isFinite(balls) && balls > 0 ? balls : 8,
+        assistMulti: assist[0] ?? 0,
+        assistTriple: assist[1] ?? 0,
+      },
+    );
+
+    if (this.captureMode) {
+      // 逐帧录制接口：外部脚本每调用一次推进一帧，并拿到一个只读状态快照。
+      (window as unknown as Record<string, unknown>)['__BF_CAPTURE__'] = {
+        step: (dt: number = FIXED_DT) => {
+          this.advance(dt, false);
+          return {
+            phase: this.engine.currentPhase,
+            remaining: this.engine.remainingBreakable,
+            total: this.engine.grid.totalBreakable,
+            balls: this.engine.activeBallCount,
+            elapsedSec: this.engine.elapsedTimeSec,
+            resultShown: this.resultShown,
+          };
+        },
+      };
+    }
   }
 
   /**
@@ -237,9 +425,27 @@ class GameApp {
   /** 页面卸载时停止循环并释放音频/输入资源。 */
   private readonly dispose = (): void => {
     cancelAnimationFrame(this.rafId);
+    this.autoplay?.dispose();
     this.input.detach();
     void this.audio.dispose();
   };
+
+  /**
+   * 读取掉落系统调试覆写（`?drops=1&dropchance=1&droppenalty=0`）。
+   *
+   * 关卡是否掉落由关卡配置 `mechanics.drops` 决定；该参数只在显式开启时
+   * 生效，用于本地试玩与 E2E（不改关卡数据也能看到道具效果）。
+   */
+  private readDropOverride(): void {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('drops') !== '1') return;
+    const chance = Number(params.get('dropchance') ?? '1');
+    const penalty = Number(params.get('droppenalty') ?? '0');
+    this.dropOverride = {
+      chance: Number.isFinite(chance) ? Math.max(0, Math.min(1, chance)) : 1,
+      penaltyRatio: Number.isFinite(penalty) ? Math.max(0, Math.min(1, penalty)) : 0,
+    };
+  }
 
   /**
    * 安全区适配（`docs/04` §2：顶部避让胶囊 90~110px，底部避让 Banner/手势条）。
@@ -279,20 +485,38 @@ class GameApp {
     this.rafId = requestAnimationFrame(this.frame);
     const dt = Math.min(MAX_FRAME_DT, (now - this.lastFrameAt) / 1000 || FIXED_DT);
     this.lastFrameAt = now;
+    this.advance(dt, true);
+  };
 
-    this.engine.update(dt);
-    this.consumeEvents();
+  /**
+   * 推进一帧（rAF 循环与逐帧录制共用同一条路径）。
+   *
+   * @param dt 本帧时长（秒）。
+   * @param withAudio 是否推进音频（逐帧录制时跳过：录制不需要声音，且音频上下文
+   *                  在无手势的自动化环境里会被浏览器挂起）。
+   */
+  private advance(dt: number, withAudio: boolean): void {
+    // 标题页期间引擎不推进（停在 READY_AIM），画布继续渲染，舞台若隐若现。
+    if (this.screen === 'game') {
+      // 自动游玩先出「手指」再推进引擎：这一帧的位移/瞄准才会在本帧生效。
+      this.autoplay?.update(dt);
+      this.engine.update(dt);
+      this.consumeEvents();
+    }
     this.renderFrame(dt);
 
-    this.audio.setIntensity(this.engine.activeBallCount, this.engine.currentSpeedMultiplier);
-    this.audio.update(dt);
+    if (withAudio) {
+      this.audio.setIntensity(this.engine.activeBallCount, this.engine.currentSpeedMultiplier);
+      this.audio.update(dt);
+    }
     this.syncHud();
-  };
+  }
 
   private renderFrame(dt: number): void {
     const e = this.engine;
-    this.dirtyBricks.length = 0;
-    // 脏砖在 consumeEvents 中已填充；快照直接引用引擎内部缓冲，不拷贝
+    // 脏砖在 consumeEvents 中已填充；快照直接引用引擎内部缓冲，不拷贝。
+    // 注意：清空必须放在 renderer.render 之后 —— 放在之前会把本帧的脏砖全部丢掉
+    // （砖块不会消失、不会掉血、也没有受击闪白）。
     this.snapshot = {
       phase: e.currentPhase,
       levelId: e.levelId,
@@ -314,6 +538,9 @@ class GameApp {
       // Milestone 7 / Step 3：Boss / 三选一快照（可选字段，向后兼容）
       boss: e.bossSnapshot,
       rogue: e.rogueSnapshot,
+      // 局内掉落道具：胶囊 / 效果槽与「挡板隐身」状态（渲染层据此绘制）
+      drops: e.dropSnapshot,
+      paddleHidden: e.paddleHidden,
     };
     const data: RenderContextData = {
       engineState: this.snapshot,
@@ -322,6 +549,8 @@ class GameApp {
       fullRebuildBricks: e.consumeBrickLayoutDirty(),
     };
     this.renderer.render(data, dt);
+    // 渲染器已同步完本帧脏砖：清空，避免下一帧重复重绘。
+    this.dirtyBricks.length = 0;
   }
 
   /* ---------------------------------------------------------------- */
@@ -357,23 +586,23 @@ class GameApp {
         break;
       case 'PADDLE_HIT':
         this.audio.playPaddleHit(event.offsetRatio);
-        this.adapter.vibrateShort('light');
+        this.vibrate('light');
         break;
       case 'SKILL_USED':
         if (event.skill === 'MULTI_LAUNCH') this.audio.playMultiLaunch();
         else this.audio.playTripleSplit();
-        this.adapter.vibrateShort('medium');
+        this.vibrate('medium');
         this.renderer.triggerScreenShake(6, 180);
         break;
       case 'DAMAGE_OVERLOAD':
         this.renderer.triggerScreenShake(10, 260);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
         break;
       case 'ENDGAME_ASSIST':
         this.renderer.triggerScreenShake(4, 160);
         break;
       case 'BALL_LOST':
-        this.adapter.vibrateShort('light');
+        this.vibrate('light');
         break;
       case 'GAME_WON':
         this.audio.playWin();
@@ -391,12 +620,16 @@ class GameApp {
       case 'BOMB_EXPLODED':
         this.audio.playBombExplosion();
         this.renderer.triggerScreenShake(12, 320);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
         this.spawnBurstParticles(event.x, event.y, event.affectedCount + 6, 6);
+        // 冲击波光环 + 极短柔闪白罩层（与微信外壳同口径）
+        this.renderer.spawnRing(event.x, event.y, RING_COLOR_GOLD, 10, 120, 0.42);
+        this.renderer.triggerFlash(0.32, 170);
         break;
       case 'PRISM_SPLIT':
         this.audio.playPrismSplit();
         this.spawnBurstParticles(event.x, event.y, 6, 5);
+        this.renderer.spawnRing(event.x, event.y, RING_COLOR_CYAN, 6, 70, 0.32);
         break;
       case 'CORE_GRANTED':
         this.audio.playCoreGrant();
@@ -405,12 +638,18 @@ class GameApp {
         break;
       case 'PRECISE_CATCH':
         this.audio.playPreciseCatch();
+        // 挡板精确接球：扩散光环 + PRECISE! 脉冲
+        this.renderer.spawnRing(this.engine.paddle.x, PADDLE_Y - 12, RING_COLOR_CYAN, 8, 90, 0.36);
+        this.renderer.spawnHint(WORLD_WIDTH * 0.5, 880, HINT_PRECISE, 0);
         break;
       case 'FEVER_ACTIVATED':
         this.audio.playFeverActivate();
         this.audio.setFever(true);
         this.renderer.triggerScreenShake(16, 420);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
+        this.renderer.spawnRing(WORLD_WIDTH * 0.5, 640, RING_COLOR_ROSE, 20, 260, 0.55);
+        this.renderer.triggerFlash(0.4, 220);
+        this.renderer.spawnHint(WORLD_WIDTH * 0.5, 880, HINT_FEVER, 0);
         break;
       case 'FEVER_ENDED':
         this.audio.playFeverEnd();
@@ -432,11 +671,69 @@ class GameApp {
       case 'BOSS_PHASE_CHANGED':
         this.audio.playBossPhase();
         this.renderer.triggerScreenShake(14, 360);
+        this.renderer.spawnRing(WORLD_WIDTH * 0.5, 420, RING_COLOR_ROSE, 20, 220, 0.5);
+        this.renderer.triggerFlash(0.28, 180);
         break;
       case 'BOSS_DEFEATED':
         this.audio.playBossDefeated();
         this.renderer.triggerScreenShake(18, 480);
-        this.adapter.vibrateShort('heavy');
+        this.vibrate('heavy');
+        this.renderer.spawnRing(WORLD_WIDTH * 0.5, 420, RING_COLOR_GOLD, 30, 320, 0.7);
+        this.renderer.triggerFlash(0.45, 260);
+        break;
+      /* ---------------- 裂变试炼：激光 / 护网 / 再生 ---------------- */
+      case 'LASER_FIRED':
+        // 激光发射：画两束光柱（关卡机制与掉落道具共用同一事件）+ 徽章轻闪 + 清脆音 + 轻微震动
+        this.renderer.spawnLaser(event.leftX, event.y, event.leftTopY);
+        this.renderer.spawnLaser(event.rightX, event.y, event.rightTopY);
+        this.badges.flashLaser();
+        this.audio.playPreciseCatch();
+        this.vibrate('light');
+        break;
+      case 'NET_SAVED':
+        // 护网救球：底部护网闪光 + 轻微震动
+        this.badges.flashNet();
+        this.vibrate('light');
+        break;
+      case 'BRICK_REGEN': {
+        // 再生回血：该砖位置一个小回血闪光
+        this.badges.flashRegen(event.x, event.y);
+        // 砖块外观随 hp 变化 → 增量重绘该格（不是受击，不闪白）。
+        const cell = this.engine.grid.at(event.col, event.row);
+        this.dirtyBricks.push({
+          col: event.col,
+          row: event.row,
+          cell: cell ?? { role: 'EMPTY', hp: 0, maxHp: 0, colorIndex: 0 },
+          destroyed: false,
+          flash: false,
+        });
+        break;
+      }
+      /* ---------------- 局内掉落道具：接住 / 漏接 / 到期 ---------------- */
+      case 'DROP_SPAWNED':
+        // 胶囊生成：只有视觉表现（画布层绘制），不出声。
+        // 新手引导借这个事件推进「奖励 / 惩罚胶囊」两步提示。
+        this.tutorial.onDropSpawned(event.kind);
+        break;
+      case 'DROP_CAUGHT':
+        // 接住道具：奖励用清脆点音，惩罚用低沉闷响。
+        if (event.kind === 'REWARD') {
+          this.audio.playPreciseCatch();
+          this.vibrate('light');
+        } else {
+          this.audio.playWallHit();
+          this.vibrate('medium');
+        }
+        // 新手引导的最后一步：接住任意胶囊 → 收尾提示并写回存档。
+        this.tutorial.onDropCaught();
+        break;
+      case 'DROP_MISSED':
+        // 漏接：低沉闷响（胶囊掉出底线）。
+        this.audio.playWallHit();
+        break;
+      case 'DROP_EXPIRED':
+        // 效果到期：收束音。
+        this.audio.playFeverEnd();
         break;
       default:
         break;
@@ -485,10 +782,13 @@ class GameApp {
   /* ---------------------------------------------------------------- */
 
   private handlePaddleDelta(dx: number): void {
+    // 标题页期间不响应游戏内指针输入
+    if (this.screen !== 'game') return;
     this.engine.setPaddleTargetX(this.engine.paddle.targetX + dx);
   }
 
   private handleAimPoint(x: number, y: number): void {
+    if (this.screen !== 'game') return;
     if (this.engine.currentPhase !== 'READY_AIM') return;
     const docked = this.engine.dockedBallPosition;
     const angleDeg = (Math.atan2(x - docked.x, -(y - docked.y)) * 180) / Math.PI;
@@ -496,8 +796,279 @@ class GameApp {
   }
 
   private handleRelease(): void {
+    if (this.screen !== 'game') return;
     if (this.engine.currentPhase !== 'READY_AIM') return;
     this.engine.releaseBall();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 标题页 / 设置 / 选关                                                 */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * 「开始游戏」：进入当前最高已解锁的内置关（首次为第 1 关），
+   * 并触发一次音频解锁（浏览器自动播放策略要求首次手势解锁音频上下文）。
+   */
+  private startGame(): void {
+    // 好友挑战局：直接进入挑战关卡（不要覆盖挑战会话）。
+    if (this.challengeSession) {
+      this.screen = 'game';
+      this.title.hide();
+      void this.audio.unlock();
+      return;
+    }
+    const target = this.highestUnlockedBuiltinIndex();
+    this.levelIndex = target;
+    this.playingCustom = false;
+    this.customConfig = null;
+    this.challengeSession = null;
+    this.challengeOutcome = null;
+    this.trialSkinId = null;
+    this.engine = this.createEngine(getBuiltinRuntimeConfig(target));
+    this.renderer.setSkin(this.effectiveSkinId);
+    this.afterLevelReload();
+    this.screen = 'game';
+    this.title.hide();
+    void this.audio.unlock();
+  }
+
+  /** 当前最高已解锁的内置关序号（0 基）。 */
+  private highestUnlockedBuiltinIndex(): number {
+    const unlocked = Math.max(1, Math.floor(this.save.unlockedLevel));
+    return Math.max(0, Math.min(BUILTIN_LEVEL_COUNT - 1, unlocked - 1));
+  }
+
+  /** 刷新标题页统计条（星级 / 金币 / 下一关文案）。 */
+  private refreshTitleStats(): void {
+    this.title.setStats({
+      stars: this.totalEarnedStars(),
+      totalStars: TOTAL_STARS,
+      coins: this.save.coins,
+      nextLevelLabel: this.nextLevelLabel(),
+    });
+  }
+
+  /** 「开始游戏」将要进入的关卡文案。 */
+  private nextLevelLabel(): string {
+    const index = this.highestUnlockedBuiltinIndex();
+    const name = BUILTIN_LEVELS[index]?.name ?? '精选关卡';
+    return `第 ${String(index + 1).padStart(2, '0')} 关 · ${name}`;
+  }
+
+  /** 存档中已获得的总星数。 */
+  private totalEarnedStars(): number {
+    let total = 0;
+    for (const id of Object.keys(this.save.stars)) {
+      total += starsOf(this.save, id);
+    }
+    return total;
+  }
+
+  /** 打开设置面板（标题页 / 局内）。 */
+  private openSettings(context: 'title' | 'game'): void {
+    this.settings.open(context, {
+      muted: this.save.muted,
+      musicMuted: this.save.musicMuted,
+      haptics: this.save.haptics,
+    });
+    // 局内打开设置时暂停战斗（面板关闭后恢复）。
+    if (context === 'game' && this.engine.currentPhase === 'PLAYING') {
+      this.engine.pause();
+      this.audio.setPaused(true);
+      this.hud.setPausedLabel(true);
+    }
+  }
+
+  /** 关闭设置面板：标题页场景回到标题页，局内场景继续游戏。 */
+  private closeSettings(): void {
+    this.settings.close();
+    if (this.screen === 'title') {
+      this.title.show();
+      return;
+    }
+    if (this.engine.currentPhase === 'PAUSED') {
+      this.engine.resume();
+      this.audio.setPaused(false);
+      this.hud.setPausedLabel(false);
+    }
+  }
+
+  /** 音效开关（立即写盘）。 */
+  private setMuted(muted: boolean): void {
+    this.muted = muted;
+    this.audio.setMuted(muted);
+    this.save.muted = muted;
+    this.adapter.writeSaveData(this.save);
+  }
+
+  /** 背景音乐开关（立即写盘，与音效分离）。 */
+  private setMusicMuted(muted: boolean): void {
+    this.audio.setMusicMuted(muted);
+    this.save.musicMuted = muted;
+    this.adapter.writeSaveData(this.save);
+  }
+
+  /** 震动开关（立即写盘，控制所有 `vibrateShort` 调用）。 */
+  private setHaptics(enabled: boolean): void {
+    this.save.haptics = enabled;
+    this.adapter.writeSaveData(this.save);
+  }
+
+  /** 震动（受 `save.haptics` 控制）。 */
+  private vibrate(type: 'light' | 'medium' | 'heavy'): void {
+    if (!this.save.haptics) return;
+    this.adapter.vibrateShort(type);
+  }
+
+  /** 打开选关面板（标题页入口）。 */
+  private openLevelPanel(): void {
+    const backLabel = this.screen === 'title' ? '返回标题' : '返回游戏';
+    this.levelPanel.open({
+      chapters: this.chapterLevelEntries(),
+      trial: this.trialLevelEntries(),
+      earnedStars: this.totalEarnedStars(),
+      totalStars: TOTAL_STARS,
+      backLabel,
+      tab: this.currentLevelTab(),
+    });
+  }
+
+  /**
+   * 打开面板时的默认页签：当前关卡所在章节；当前是试炼关则停在试炼页签。
+   */
+  private currentLevelTab(): number {
+    if (this.levelIndex >= BUILTIN_LEVEL_COUNT) return TRIAL_TAB_INDEX;
+    return chapterOfLevelIndex(this.levelIndex);
+  }
+
+  /** 选关面板中选中一关：切换关卡并进入局内。 */
+  private selectLevel(index: number): void {
+    this.switchLevel(index);
+    this.screen = 'game';
+    this.title.hide();
+  }
+
+  /**
+   * 章节关条目（4 章 × 10 关 = 40 关）。
+   *
+   * 序号为全局编号 01~40；章节划分取自共享模块 `chapters.ts`。
+   */
+  private chapterLevelEntries(): LevelSelectEntry[][] {
+    const chapters: LevelSelectEntry[][] = [];
+    for (let chapter = 0; chapter < CHAPTER_COUNT; chapter += 1) {
+      const start = chapterStartIndex(chapter);
+      const entries: LevelSelectEntry[] = [];
+      for (let i = start; i < start + LEVELS_PER_CHAPTER && i < BUILTIN_LEVEL_COUNT; i += 1) {
+        const def = BUILTIN_LEVELS[i]!;
+        entries.push({
+          index: i,
+          no: String(i + 1).padStart(2, '0'),
+          name: def.name,
+          locked: i + 1 > this.save.unlockedLevel,
+          stars: starsOf(this.save, def.id),
+          bestTimeSec: this.save.bestTimesSec[def.id] ?? null,
+          chips: this.levelChips(def.mechanics),
+        });
+      }
+      chapters.push(entries);
+    }
+    return chapters;
+  }
+
+  /** 试炼关条目（3 个 Step 3 + 4 个裂变试炼；全部默认解锁）。 */
+  private trialLevelEntries(): LevelSelectEntry[] {
+    const entries: LevelSelectEntry[] = [];
+    const sources: ReadonlyArray<{
+      defs: readonly { id: string; name: string; mechanics?: { laserEvery?: number; safetyNet?: number; regenSec?: number; bossMode?: boolean; roguePoolId?: string } }[];
+      start: number;
+    }> = [
+      { defs: STEP3_DEMO_LEVELS, start: BUILTIN_LEVEL_COUNT },
+      { defs: STEP4_TRIAL_LEVELS, start: TRIAL_LEVEL_START },
+    ];
+    let ordinal = 0;
+    for (const source of sources) {
+      source.defs.forEach((def, i) => {
+        const index = source.start + i;
+        ordinal += 1;
+        entries.push({
+          index,
+          no: `试炼 ${String(ordinal).padStart(2, '0')}`,
+          name: def.name,
+          locked: false,
+          stars: starsOf(this.save, def.id),
+          bestTimeSec: this.save.bestTimesSec[def.id] ?? null,
+          chips: this.levelChips(def.mechanics),
+        });
+      });
+    }
+    return entries;
+  }
+
+  /** 机制徽章文案（按 `mechanics` 判定）。 */
+  private levelChips(
+    mechanics:
+      | { laserEvery?: number; safetyNet?: number; regenSec?: number; bossMode?: boolean; roguePoolId?: string }
+      | undefined,
+  ): string[] {
+    if (!mechanics) return [];
+    const chips: string[] = [];
+    if (mechanics.laserEvery && mechanics.laserEvery > 0) chips.push('激光');
+    if (mechanics.safetyNet && mechanics.safetyNet > 0) chips.push('护网');
+    if (mechanics.regenSec && mechanics.regenSec > 0) chips.push('再生');
+    if (mechanics.bossMode) chips.push('Boss');
+    if (mechanics.roguePoolId) chips.push('肉鸽');
+    return chips;
+  }
+
+  /**
+   * 刷新局内机制徽章。
+   *
+   * 「是否开启」来自关卡配置（`mechanics`）；运行期数值（充能 / 剩余次数）
+   * 在引擎快照可用时覆盖，否则回落到配置值。
+   *
+   * 只有数值变化时才重建徽章状态对象并写 DOM，避免每帧分配。
+   */
+  private refreshBadges(): void {
+    const mechanics = this.currentMechanics;
+    const laser = this.engine.laserSnapshot;
+    const net = this.engine.safetyNetSnapshot;
+    const laserEvery = mechanics?.laserEvery ?? 0;
+    const safetyNet = mechanics?.safetyNet ?? 0;
+    const laserCharge = laser.enabled ? laser.charge : 0;
+    const laserEveryNow = laser.enabled ? laser.every : laserEvery;
+    const netCharges = net.enabled ? net.charges : safetyNet;
+    const netMax = net.enabled ? net.maxCharges : safetyNet;
+    const regenSec = mechanics?.regenSec ?? 0;
+
+    if (
+      laserCharge === this.lastLaserCharge &&
+      laserEveryNow === this.lastLaserEvery &&
+      netCharges === this.lastNetCharges &&
+      netMax === this.lastNetMax &&
+      regenSec === this.lastRegenSec &&
+      mechanics === this.lastBadgeMechanics
+    ) {
+      return;
+    }
+    this.lastLaserCharge = laserCharge;
+    this.lastLaserEvery = laserEveryNow;
+    this.lastNetCharges = netCharges;
+    this.lastNetMax = netMax;
+    this.lastRegenSec = regenSec;
+    this.lastBadgeMechanics = mechanics;
+
+    const state: MechanicBadgeState = {
+      laser:
+        laserEvery > 0
+          ? { enabled: true, charge: laserCharge, every: laserEveryNow }
+          : null,
+      net:
+        safetyNet > 0
+          ? { enabled: true, charges: netCharges, maxCharges: netMax }
+          : null,
+      regen: regenSec > 0 ? { enabled: true, sec: regenSec } : null,
+    };
+    this.badges.setState(state);
   }
 
   /* ---------------------------------------------------------------- */
@@ -517,77 +1088,24 @@ class GameApp {
     this.hud.setPausedLabel(paused);
   }
 
-  private toggleMuted(): void {
-    this.muted = !this.muted;
-    this.audio.setMuted(this.muted);
-    this.hud.setSoundLabel(this.muted);
-    this.save.muted = this.muted;
-    this.adapter.writeSaveData(this.save);
-  }
-
-  private useMultiLaunch(): void {
-    // 库存为 0 → 进入「观看激励（模拟）补给」流程，而不是禁用按钮。
-    if (this.engine.skillInventory.multiLaunchCount <= 0) {
-      void this.refillSkill('MULTI_LAUNCH');
-      return;
-    }
-    const result = this.engine.useMultiLaunch();
-    if (!result.used) return;
-    this.consumeSkillCredit('MULTI_LAUNCH');
-  }
-
-  private useTripleSplit(): void {
-    if (this.engine.skillInventory.tripleSplitCount <= 0) {
-      void this.refillSkill('TRIPLE_SPLIT');
-      return;
-    }
-    const result = this.engine.useTripleSplit();
-    if (!result.used) return;
-    this.consumeSkillCredit('TRIPLE_SPLIT');
-  }
-
   /* ---------------------------------------------------------------- */
   /* 商业化循环（docs/04 §3.1）                                        */
   /* ---------------------------------------------------------------- */
 
+  /** 失败复活（商业化循环 ①）：观看激励 → 保留已碎砖块进度 + 赠送 3 颗球。 */
   /**
-   * 技能补给（商业化循环 ②）：观看激励广告 → 发放库存。
+   * 复活续关但不弹激励广告（自动游玩 / 录制专用）。
    *
-   * 观看期间**自动暂停物理**，领完立刻恢复（`docs/04` 明确要求）。
+   * 录制画面里不能出现「观看激励视频」弹窗；AI 掉球后直接续关即可。
    */
-  private async refillSkill(skill: 'MULTI_LAUNCH' | 'TRIPLE_SPLIT'): Promise<void> {
-    const placement = skill === 'MULTI_LAUNCH' ? 'REFILL_SKILL_BLUE' : 'REFILL_SKILL_ORANGE';
-    const wasPlaying = this.engine.currentPhase === 'PLAYING';
-    if (wasPlaying) {
-      this.engine.pause();
-      this.audio.setPaused(true);
-      this.hud.setPausedLabel(true);
-    }
-    try {
-      const { rewarded } = await this.adapter.showRewardedVideo(placement);
-      if (rewarded) {
-        // 广告补给属于**全局额外库存**：引擎发放的同时记入 extraStock 并写盘，
-        // 使用时优先扣本关配额，配额耗尽后才会真实扣减这份全局库存。
-        this.engine.grantSkill(skill, SKILL_REFILL_COUNT);
-        if (skill === 'MULTI_LAUNCH') {
-          this.extraStock.multi += SKILL_REFILL_COUNT;
-          this.save.multiLaunchStock = this.extraStock.multi;
-        } else {
-          this.extraStock.triple += SKILL_REFILL_COUNT;
-          this.save.tripleSplitStock = this.extraStock.triple;
-        }
-        this.adapter.writeSaveData(this.save);
-      }
-    } finally {
-      if (wasPlaying && this.engine.currentPhase === 'PAUSED') {
-        this.engine.resume();
-        this.audio.setPaused(false);
-        this.hud.setPausedLabel(false);
-      }
-    }
+  private reviveWithoutAd(): void {
+    this.hud.hideModal();
+    if (!this.engine.revive(REVIVE_BALL_COUNT)) return;
+    this.resultShown = false;
+    this.hud.setPausedLabel(false);
+    this.audio.setPaused(false);
   }
 
-  /** 失败复活（商业化循环 ①）：观看激励 → 保留已碎砖块进度 + 赠送 3 颗球。 */
   private async watchRevive(): Promise<void> {
     const { rewarded } = await this.adapter.showRewardedVideo('REVIVE_KEEP_PROGRESS');
     if (!rewarded) return;
@@ -598,30 +1116,34 @@ class GameApp {
     this.audio.setPaused(false);
   }
 
-  /** 过关双倍金币（商业化循环 ①的结算分支）：看完激励再发一份基础奖励。 */
-  private async watchDoubleCoins(baseCoins: number): Promise<void> {
+  /** 过关双倍金币（商业化循环 ①的结算分支）：看完激励再发一份结算金币。 */
+  private async watchDoubleCoins(): Promise<void> {
+    const settlement = this.settlement;
+    if (!settlement) return;
     const { rewarded } = await this.adapter.showRewardedVideo('DOUBLE_CLEAR_REWARD');
     if (!rewarded) return;
-    this.save.coins += baseCoins;
+    // 翻倍 = 再发一份本次结算金币（基础 + 星级），然后重新弹出结算窗。
+    this.save.coins += settlement.totalCoins;
     this.adapter.writeSaveData(this.save);
     this.hud.setCoins(this.save.coins);
+    this.refreshTitleStats();
     // 看完激励广告后必须**重新弹出结算窗**：
     // 原实现看完只加金币，弹窗已被隐藏 → 玩家看不到翻倍结果，也没有下一步入口。
-    this.showWinModal(this.winElapsedSec, baseCoins, true);
+    this.showWinModal(this.winElapsedSec, settlement, true);
   }
 
   /**
    * 通关结算弹窗。
    *
+   * 弹窗动作 ≤ 3：主动作（下一关 / 分享战绩）+ 金币翻倍 + 重开本关；
+   * 「生成挑战码」入口放在结算明细区（非弹窗动作）。
+   *
    * @param doubled 是否已通过激励广告把金币翻倍（翻倍后不再提供"翻倍"入口）。
    */
-  private showWinModal(elapsedSec: number, baseCoins: number, doubled: boolean): void {
+  private showWinModal(elapsedSec: number, settlement: ClearSettlement, doubled: boolean): void {
     const hasNext =
       !this.playingCustom &&
       this.levelIndex + 1 < BUILTIN_LEVEL_COUNT;
-    const baseBody = doubled
-      ? `基础奖励 ${baseCoins} 金币已翻倍，额外到账 ${baseCoins} 金币（当前 ${this.save.coins} 金币）`
-      : `用时 ${elapsedSec.toFixed(1)} 秒 · 获得 ${baseCoins} 金币 · 剩余灰墙不计入目标`;
     const outcome = this.challengeOutcome;
     const actions: ModalAction[] = [];
     if (outcome) {
@@ -631,28 +1153,49 @@ class GameApp {
         primary: true,
         onClick: () => this.shareChallengeResult(elapsedSec),
       });
-    } else {
-      // 普通关 / Step 3 / Studio 自定义关：提供「主动发起第一条挑战」的入口，
-      // 玩家不必先收到别人的链接才能开挑战。
+    } else if (hasNext) {
       actions.push({
-        label: '生成挑战码',
+        label: '下一关',
         primary: true,
-        onClick: () => this.shareChallengeResult(elapsedSec),
+        onClick: () => this.switchLevel(this.levelIndex + 1),
+      });
+    } else {
+      actions.push({
+        label: '重开本关',
+        primary: true,
+        onClick: () => this.restartLevel(),
       });
     }
     if (!doubled) {
-      actions.push({ label: '金币翻倍（观看激励）', onClick: () => void this.watchDoubleCoins(baseCoins) });
+      actions.push({ label: '金币翻倍（观看激励）', onClick: () => void this.watchDoubleCoins() });
     }
-    actions.push({ label: '重开本关', onClick: () => this.restartLevel() });
-    if (hasNext) {
-      actions.push({
-        label: '下一关',
-        onClick: () => this.switchLevel(this.levelIndex + 1),
-      });
+    if (hasNext || outcome) {
+      actions.push({ label: '重开本关', onClick: () => this.restartLevel() });
     }
+
     const title = outcome ? outcome.title : '通关！';
-    const body = outcome ? `${outcome.body}\n${baseBody}` : baseBody;
-    this.hud.showModal(title, body, actions);
+    const note = doubled
+      ? '已通过激励视频把金币翻倍（额外到账同额金币）。'
+      : '剩余灰墙不计入目标';
+    const body = outcome ? `${outcome.body}\n${note}` : note;
+
+    // 金币明细：基础结算（基础 + 剩余比例 + 首通 + 全清）与星级奖励拆开显示。
+    const breakdown = this.settlementBreakdown;
+    const detail = {
+      stars: settlement.stars,
+      elapsedSec,
+      bestTimeSec: settlement.bestTimeSec,
+      newBestTime: settlement.newBestTime,
+      coinBreakdown: {
+        base: breakdown.base,
+        remaining: breakdown.remaining,
+        star: breakdown.star,
+        total: settlement.totalCoins,
+      },
+      extraLabel: outcome ? null : '生成挑战码',
+      onExtra: () => this.shareChallengeResult(elapsedSec),
+    };
+    this.hud.showModal(title, body, actions, detail);
   }
 
   /** 皮肤商店（商业化循环 ③）。 */
@@ -717,97 +1260,64 @@ class GameApp {
   }
 
   /**
-   * 用「本关配额 + 全局额外库存」构造引擎。
+   * 构造引擎。
    *
-   * 两类库存严格分离：
-   *   - `levelQuota`：本关初始配额，每关重置，**不写盘**；
-   *   - `extraStock`：广告/购买获得的全局额外库存，跨关保留、**写盘**。
-   *
-   * 引擎库存 = 本关配额 + 全局额外库存（关内击碎砖块充能另计，属关内收益）。
+   * 技能（连发 / 分裂）不再由外壳发放：所有道具只能**本局内从天上获得**
+   * （击碎砖块 → 掉落胶囊 → 挡板接住），引擎在结算瞬发道具时会自行充能。
    */
   private createEngine(level: LevelRuntimeConfig): GameEngine {
-    this.levelQuota = {
-      multi: level.initialSkills?.multiLaunchCount ?? 0,
-      triple: level.initialSkills?.tripleSplitCount ?? 0,
-    };
-    this.extraStock = {
-      multi: this.save.multiLaunchStock,
-      triple: this.save.tripleSplitStock,
-    };
-    return new GameEngine({
-      level,
-      initialSkills: {
-        multiLaunchCount: this.levelQuota.multi + this.extraStock.multi,
-        tripleSplitCount: this.levelQuota.triple + this.extraStock.triple,
-      },
-    });
+    // 记录本关机制配置（局内徽章据此判断显示哪些机制）。
+    this.currentMechanics = level.mechanics ?? null;
+    return new GameEngine({ level: this.applyDropOverride(level) });
   }
 
   /**
-   * 把**全局额外库存的真实剩余**写回存档。
+   * 掉落系统调试覆写（`?drops=1`）。
    *
-   * 关键：写回的是 `extraStock` 本身，而不是"引擎当前库存"，
-   * 否则玩家用完的全局库存会在重开时被 `Math.max` 回满（刷技能漏洞）。
+   * 关卡是否掉落由关卡配置 `mechanics.drops` 决定；调试参数用于在不改
+   * 关卡数据的前提下强制开启（本地试玩 / E2E 用）。
    */
-  private persistSkillStock(): void {
-    this.save.multiLaunchStock = this.extraStock.multi;
-    this.save.tripleSplitStock = this.extraStock.triple;
-    this.adapter.writeSaveData(this.save);
+  private applyDropOverride(level: LevelRuntimeConfig): LevelRuntimeConfig {
+    const override = this.dropOverride;
+    if (!override) return level;
+    return {
+      ...level,
+      mechanics: { ...(level.mechanics ?? {}), drops: override },
+    };
   }
 
-  /**
-   * 消耗一次技能额度：优先扣本关配额，配额耗尽才扣全局额外库存。
-   *
-   * 只有真正动用了全局库存时才写盘（配额是本关收益，不入存档）。
-   */
-  private consumeSkillCredit(skill: 'MULTI_LAUNCH' | 'TRIPLE_SPLIT'): void {
-    const isBlue = skill === 'MULTI_LAUNCH';
-    const next = consumeSkillCredit({
-      quota: isBlue ? this.levelQuota.multi : this.levelQuota.triple,
-      extra: isBlue ? this.extraStock.multi : this.extraStock.triple,
-    });
-    if (isBlue) {
-      this.levelQuota.multi = next.quota;
-      this.extraStock.multi = next.extra;
-      if (next.usedExtra) {
-        this.save.multiLaunchStock = next.extra;
-        this.adapter.writeSaveData(this.save);
-      }
-    } else {
-      this.levelQuota.triple = next.quota;
-      this.extraStock.triple = next.extra;
-      if (next.usedExtra) {
-        this.save.tripleSplitStock = next.extra;
-        this.adapter.writeSaveData(this.save);
-      }
-    }
-  }
-
-  /** 选关下拉的完整列表：20 关内置关 + Step 3 演示关（挑战关，始终可选）。 */
+  /** 选关下拉的完整列表：40 关内置关 + 3 个 Step 3 + 4 个裂变试炼。 */
   private levelSelectNames(): string[] {
     const names = BUILTIN_LEVELS.map((d) => d.name);
     for (const level of STEP3_DEMO_LEVELS) names.push(`★ ${level.name}`);
+    for (const level of STEP4_TRIAL_LEVELS) names.push(`★ ${level.name}`);
     return names;
   }
 
-  /** 选关下拉中可解锁的条目数（Step 3 挑战关恒定解锁）。 */
+  /** 选关下拉中可解锁的条目数（Step 3 / 裂变试炼关恒定解锁）。 */
   private selectableLevelCount(): number {
-    return Math.max(this.save.unlockedLevel, BUILTIN_LEVEL_COUNT) + STEP3_DEMO_LEVEL_COUNT;
+    return Math.max(this.save.unlockedLevel, BUILTIN_LEVEL_COUNT) + STEP3_DEMO_LEVEL_COUNT + STEP4_TRIAL_LEVEL_COUNT;
+  }
+
+  /** 按全局序号取关卡运行时配置（0~39 内置 / 40~42 Step 3 / 43~46 裂变试炼）。 */
+  private runtimeConfigFor(index: number): LevelRuntimeConfig {
+    if (index < BUILTIN_LEVEL_COUNT) return getBuiltinRuntimeConfig(index);
+    if (index < TRIAL_LEVEL_START) return getStep3RuntimeConfig(index - BUILTIN_LEVEL_COUNT);
+    return getStep4RuntimeConfig(index - TRIAL_LEVEL_START);
   }
 
   private switchLevel(index: number): void {
-    const total = BUILTIN_LEVEL_COUNT + STEP3_DEMO_LEVEL_COUNT;
+    const total = TOTAL_LEVEL_COUNT;
     const safe = Math.max(0, Math.min(total - 1, index));
-    // Step 3 演示关是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
+    // Step 3 演示关与裂变试炼关是**可选挑战关**：不做解锁校验，也不影响内置关卡进度。
     if (safe >= BUILTIN_LEVEL_COUNT) {
-      this.persistSkillStock();
       this.levelIndex = safe;
       this.playingCustom = false;
       this.customConfig = null;
       this.challengeSession = null;
       this.challengeOutcome = null;
       this.trialSkinId = null;
-      this.engine = this.createEngine(getStep3RuntimeConfig(safe - BUILTIN_LEVEL_COUNT));
+      this.engine = this.createEngine(this.runtimeConfigFor(safe));
       this.renderer.setSkin(this.effectiveSkinId);
       this.afterLevelReload();
       return;
@@ -823,7 +1333,6 @@ class GameApp {
       );
       return;
     }
-    this.persistSkillStock();
     this.levelIndex = safe;
     this.playingCustom = false;
     this.customConfig = null;
@@ -837,7 +1346,6 @@ class GameApp {
 
   /** Studio 一键试玩：注入自定义关卡运行时配置并立即开局。 */
   private loadCustomLevel(config: LevelRuntimeConfig): void {
-    this.persistSkillStock();
     this.playingCustom = true;
     this.customConfig = config;
     this.challengeSession = null;
@@ -873,7 +1381,6 @@ class GameApp {
 
   /** 载入挑战会话（关卡配置已由 `openChallenge` 还原）。 */
   private loadChallengeSession(session: ChallengeSession): void {
-    this.persistSkillStock();
     this.playingCustom = true;
     this.customConfig = session.config;
     this.challengeSession = session;
@@ -902,11 +1409,7 @@ class GameApp {
       return buildShareCode(this.customConfig, null, elapsedSec);
     }
     if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
-      return buildShareCode(
-        getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT),
-        null,
-        elapsedSec,
-      );
+      return buildShareCode(this.runtimeConfigFor(this.levelIndex), null, elapsedSec);
     }
     return buildShareCode(getBuiltinRuntimeConfig(this.levelIndex), this.levelIndex, elapsedSec);
   }
@@ -915,6 +1418,9 @@ class GameApp {
   private currentLevelLabel(): string {
     if (this.challengeSession) return '好友挑战关';
     if (this.playingCustom) return this.customConfig?.name ?? '自定义关卡';
+    if (this.levelIndex >= TRIAL_LEVEL_START) {
+      return STEP4_TRIAL_LEVELS[this.levelIndex - TRIAL_LEVEL_START]?.name ?? '裂变试炼关';
+    }
     if (this.levelIndex >= BUILTIN_LEVEL_COUNT) {
       return STEP3_DEMO_LEVELS[this.levelIndex - BUILTIN_LEVEL_COUNT]?.name ?? '挑战关卡';
     }
@@ -953,16 +1459,12 @@ class GameApp {
   }
 
   private restartLevel(): void {
-    this.persistSkillStock();
     this.trialSkinId = null;
-    // 重建引擎：本关配额重置为关卡初始值，
-    // 全局额外库存保持真实剩余（已用掉的不会被"重开即回满"）。
+    // 重建引擎：本关重新开始（局内掉落的道具与效果全部复位）。
     const level =
       this.playingCustom && this.customConfig
         ? this.customConfig
-        : this.levelIndex >= BUILTIN_LEVEL_COUNT
-          ? getStep3RuntimeConfig(this.levelIndex - BUILTIN_LEVEL_COUNT)
-          : getBuiltinRuntimeConfig(this.levelIndex);
+        : this.runtimeConfigFor(this.levelIndex);
     this.engine = this.createEngine(level);
     this.renderer.setSkin(this.effectiveSkinId);
     this.afterLevelReload();
@@ -977,6 +1479,60 @@ class GameApp {
     this.hud.setSpeedLabel(1);
     this.hud.setPausedLabel(false);
     this.audio.setPaused(false);
+    // 底栏选关下拉跟随当前关卡
+    this.hud.fillLevelSelect(
+      this.levelSelectNames(),
+      this.levelIndex,
+      this.selectableLevelCount(),
+    );
+    this.refreshBadges();
+    this.refreshTitleStats();
+    this.autoplay?.reset();
+    this.syncTutorialArming();
+  }
+
+  /**
+   * 新手引导的武装判定。
+   *
+   * 只有**第 1 关**且存档 `tutorialDone === false` 时才武装引导；
+   * 其它关卡一律解除武装（引导只在第 1 关出现，避免打扰其它关卡的正常游玩）。
+   */
+  private syncTutorialArming(): void {
+    const isFirstLevel = !this.playingCustom && this.levelIndex === 0;
+    if (isFirstLevel && !this.save.tutorialDone) {
+      this.tutorial.arm();
+    } else {
+      this.tutorial.disarm();
+    }
+  }
+
+  /** 新手引导走完：写回存档 `tutorialDone = true`（存档是唯一事实源）。 */
+  private completeTutorial(): void {
+    if (this.save.tutorialDone) return;
+    this.save.tutorialDone = true;
+    this.adapter.writeSaveData(this.save);
+  }
+
+  /**
+   * 设置面板「重看引导」：把存档标记复位并重新武装引导。
+   *
+   * 引导只在第 1 关出现，因此这里同时切到第 1 关，玩家马上就能看到提示。
+   */
+  private replayTutorial(): void {
+    this.save.tutorialDone = false;
+    this.adapter.writeSaveData(this.save);
+    this.closeSettings();
+    // 切到第 1 关：`afterLevelReload` 会据此重新武装引导（存档标记已复位）。
+    if (this.screen === 'title') {
+      this.selectLevel(0);
+      return;
+    }
+    this.switchLevel(0);
+  }
+
+  /** 打开隐私政策 / 帮助与反馈弹窗（模态，盖在设置面板之上）。 */
+  private openLegal(kind: 'privacy' | 'help'): void {
+    this.legal.open(kind);
   }
 
   private switchSkin(skinId: string): void {
@@ -1009,23 +1565,29 @@ class GameApp {
       ? evaluateChallenge(challenge, elapsedSec, previousBest)
       : null;
 
-    // 最佳秒数（WebAdapter.submitRankScore 已写盘，这里同步到内存存档用于首通判定）。
+    // 首通判定必须在结算写入最佳用时**之前**取。
     const firstClear = this.save.bestTimesSec[levelId] === undefined;
-    recordBestTime(this.save, levelId, elapsedSec);
+    const remainingRatio = Math.max(0, Math.min(1, 1 - this.engine.remainingRatio));
 
-    // 解锁下一关（Studio 自定义关 / Step 3 挑战关都不参与内置关卡解锁）。
+    // 过关结算（唯一入口）：评星 + 记录星级 / 最佳用时 + 基础金币与星级奖励入账。
+    const settlement = settleClear(this.save, {
+      levelId,
+      elapsedSec,
+      remainingRatio,
+      firstClear,
+    });
+    this.settlement = settlement;
+    this.settlementBreakdown = {
+      base: CLEAR_BASE_COINS,
+      remaining: Math.max(0, settlement.baseCoins - CLEAR_BASE_COINS),
+      star: settlement.starCoins,
+    };
+
+    // 解锁下一关（Studio 自定义关 / Step 3 / 裂变试炼关都不参与内置关卡解锁）。
     if (!this.playingCustom && this.levelIndex < BUILTIN_LEVEL_COUNT) {
       unlockNextLevel(this.save, this.levelIndex);
     }
 
-    // 过关结算金币（基础奖励）。
-    const remainingRatio = 1 - this.engine.remainingRatio;
-    const baseCoins = grantClearReward(this.save, {
-      remainingRatio: Math.max(0, Math.min(1, remainingRatio)),
-      firstClear,
-      doubled: false,
-    });
-    this.persistSkillStock();
     this.adapter.writeSaveData(this.save);
     this.hud.setCoins(this.save.coins);
     this.hud.fillLevelSelect(
@@ -1033,15 +1595,15 @@ class GameApp {
       this.levelIndex,
       this.selectableLevelCount(),
     );
+    this.refreshTitleStats();
 
     this.winElapsedSec = elapsedSec;
-    this.showWinModal(elapsedSec, baseCoins, false);
+    this.showWinModal(elapsedSec, settlement, false);
   }
 
   private onLevelLost(remainingRatio: number): void {
     if (this.resultShown) return;
     this.resultShown = true;
-    this.persistSkillStock();
     this.hud.showModal(
       '球全部出界',
       `剩余可破坏砖块 ${(remainingRatio * 100).toFixed(1)}%`,
@@ -1057,12 +1619,10 @@ class GameApp {
   }
 
   /* ---------------------------------------------------------------- */
-  /* HUD 每帧同步（技能库存 / 暂停态）                                   */
+  /* HUD 每帧同步（连击 / 暂停态 / 道具徽章）                             */
   /* ---------------------------------------------------------------- */
 
   private syncHud(): void {
-    const inv = this.engine.skillInventory;
-    this.hud.setSkillCounts(inv.multiLaunchCount, inv.tripleSplitCount);
     // 街机连击脉冲（舞台中下侧，不挡砖阵与挡板）
     this.hud.setCombo(this.engine.combo);
     // 暂停态每帧同步（含后台自动暂停/恢复），保证按钮图标与真实状态一致。
@@ -1073,6 +1633,12 @@ class GameApp {
     this.hud.setFever(fever.energy, fever.maxEnergy, fever.active);
     // Milestone 7 / Step 3：Boss 血条（无 Boss 关卡时传 null → 隐藏）
     this.hud.setBoss(this.engine.bossSnapshot);
+    // 裂变试炼：局内机制徽章（数值不变则不触碰 DOM）
+    this.refreshBadges();
+    // 局内掉落道具：生效中的效果徽章（元素按道具 id 复用，不每帧重建）
+    this.dropBadges.sync(this.engine.dropSnapshot);
+    // 新手引导：只在阶段变化时改提示文案（内部有脏值缓存，不每帧重建 DOM）
+    this.tutorial.sync(this.engine.currentPhase);
   }
 }
 
